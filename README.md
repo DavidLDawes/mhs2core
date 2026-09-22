@@ -5,8 +5,13 @@ grblHAL controller over USB serial. See `MHS-PROPOSAL.md` for the design this im
 
 This first slice covers exactly the "suggested starting point" from that proposal, against
 one grblHAL/RP2040 controller: `info`, `capabilities`, `settings`, a setting's description,
-`state` (polled, not yet push-subscribed), `run_gcode_line`, `move_axis`, `home`,
-`send_realtime_command`, and `emergency_stop`.
+`state`, `run_gcode_line`, `move_axis`, `home`, `send_realtime_command`, and
+`emergency_stop`.
+
+`device://{id}/state` supports `resources/subscribe` — see `mhs2core/server.py`'s module
+docstring for how pushes are sourced (grblHAL's own `$481` auto-report if already turned on,
+this server's own polling fallback otherwise, since turning `$481` on requires a real
+hardware reboot this server won't trigger on your behalf).
 
 ## Setup
 
@@ -36,4 +41,13 @@ those two manually, deliberately, not from an unattended script):
 
 ```
 .venv\Scripts\python scripts/smoke_test.py COM6
+```
+
+`scripts/subscribe_test.py` verifies `resources/subscribe` on `.../state` specifically:
+confirms the server advertises `resources.subscribe: true`, that subscribing actually
+delivers `notifications/resources/updated` while the machine moves, and that unsubscribing
+stops them.
+
+```
+.venv\Scripts\python scripts/subscribe_test.py COM6
 ```

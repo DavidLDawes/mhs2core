@@ -7,6 +7,7 @@ dependencies = [
     "mcp[cli]<2",
     "pyserial>=3.5",
     "pyserial-asyncio>=0.6",
+    "pydantic>=2",
 ]
 
 [tool.setuptools.packages.find]

@@ -13,7 +13,7 @@ server and multiplexes three kinds of traffic on one serial port:
      their own on this channel;
   3. `<...>` status reports, which arrive asynchronously - either because this link
      asked for one with `?`, or because the controller's own auto-report timer
-     (`$10`/`report_interval`) is pushing them unprompted.
+     (`$481`, `Setting_AutoReportInterval`) is pushing them unprompted.
 
 Only one line command may be in flight at a time (the controller's line parser is
 strictly synchronous), enforced here with a lock. Realtime bytes and `?` may be sent
@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 import serial_asyncio
@@ -86,11 +87,24 @@ class GrblStatus:
 
 
 class GrblLink:
-    """One open connection to one grblHAL controller."""
+    """One open connection to one grblHAL controller.
 
-    def __init__(self, port: str, baud: int = BAUD):
+    `on_status`, if given, is awaited (as its own task, so a slow subscriber can never
+    stall the reader loop) every time a *new* status report is parsed - whether it was
+    requested with `request_status()` or arrived unprompted, pushed by the
+    controller's own auto-report timer (`$481`, see `set_auto_report_interval()`).
+    That is the hook `resources/subscribe` on `.../state` is built on.
+    """
+
+    def __init__(
+        self,
+        port: str,
+        baud: int = BAUD,
+        on_status: Callable[[GrblStatus], Awaitable[None]] | None = None,
+    ):
         self.port = port
         self.baud = baud
+        self._on_status = on_status
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task | None = None
@@ -141,6 +155,8 @@ class GrblLink:
             for fut in waiters:
                 if not fut.done():
                     fut.set_result(status)
+            if self._on_status is not None:
+                asyncio.create_task(self._on_status(status))
             return
         if line.startswith("ALARM:"):
             self.latest_alarm = line
@@ -202,3 +218,45 @@ class GrblLink:
             return await asyncio.wait_for(fut, timeout)
         except asyncio.TimeoutError as e:
             raise GrblLinkError(f"no status report within {timeout}s") from e
+
+    async def get_auto_report_interval(self) -> int:
+        """Read `$481` (Setting_AutoReportInterval) back from `$$`. 0 = disabled."""
+        lines = await self.send_command("$$")
+        for line in lines:
+            if line.startswith("$481="):
+                return int(float(line.partition("=")[2]))
+        return 0
+
+    async def set_auto_report_interval(self, ms: int) -> None:
+        """Set `$481` (Setting_AutoReportInterval); 0 disables unprompted pushes.
+
+        Confirmed on hardware: this setting is genuinely reboot-required, not just
+        marked that way - writing it has NO effect on the running controller, not
+        even across a soft reset (ctrl-X). Only `reboot()` (`$REBOOT`, a real
+        hardware reboot via the driver's `hal.reboot()`) picks up the new value,
+        and that drops this link's serial connection - the controller's USB CDC
+        device disconnects and re-enumerates. This method does not call reboot()
+        for you; do that deliberately, and reconnect afterward.
+        """
+        await self.send_command(f"$481={ms}")
+
+    async def reboot(self) -> None:
+        """`$REBOOT`: a real hardware reboot via the driver's `hal.reboot()`.
+
+        This is what makes a changed `$481` take effect (see set_auto_report_interval()
+        above) - and it drops this link's connection. The controller's USB CDC device
+        disconnects and re-enumerates; this link does not reconnect on its own, and
+        should be discarded (reconnect with a fresh GrblLink instead). Homing status
+        and any unsaved state are lost, exactly as after a power cycle.
+
+        Deliberately does not go through send_command(): the port can vanish before
+        (or instead of) an `ok` ever arrives, and there is no reply worth waiting for
+        once nothing here will be reused.
+        """
+        if self._writer is None:
+            raise GrblLinkError("not connected")
+        self._writer.write(b"$REBOOT\n")
+        try:
+            await self._writer.drain()
+        except Exception:
+            pass  # the port may already be gone by the time this flushes

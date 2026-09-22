@@ -1,7 +1,7 @@
 """MHS: an MCP server exposing one grblHAL controller over USB serial.
 
 Scope, deliberately: exactly what MHS-PROPOSAL.md's "Suggested starting point" lists -
-info, capabilities, settings, state (polled for now - see below), run_gcode_line,
+info, capabilities, settings, state (subscribable - see below), run_gcode_line,
 move_axis, home, send_realtime_command, emergency_stop - against the single
 grblHAL/RP2040 controller on the bench. Not a multi-device registry, not a generalized
 capability-manifest schema; both are explicitly deferred (proposal §4, uncertainties 1
@@ -13,31 +13,69 @@ Run it with the serial port set:
 
 `MHS_DEVICE_ID` (default "pico1") is the `{device_id}` this server answers to in every
 resource URI; a request for any other id is rejected rather than silently ignored.
+
+## `.../state` and `resources/subscribe`
+
+`device://{id}/state` is the one resource that changes on its own, and it supports
+`resources/subscribe`: a client that subscribes gets `notifications/resources/updated`
+whenever the controller's status changes, instead of having to poll `read_resource`
+itself.
+
+grblHAL has a native push mechanism for this - `$481` (Setting_AutoReportInterval) makes
+the controller stream unprompted `<...>` status reports on a timer. This server uses it
+automatically when it's already turned on. But `$481` is genuinely reboot-required -
+confirmed on hardware, writing it has no effect until a real reboot (`$REBOOT`, via the
+driver's `hal.reboot()`), which drops the USB CDC connection and re-enumerates the
+device. Flipping it on as a side effect of a client merely subscribing would silently
+reboot the machine (losing homed status) and require this server to reconnect - real
+USB-reliability work (MHS-PROPOSAL.md §3's second bullet) this slice doesn't take on.
+
+So: if `$481` is already non-zero (set ahead of time, e.g. in `my_machine.h`'s
+`DEFAULT_AUTOREPORT_INTERVAL`, or manually via `$481=<ms>` + `$REBOOT`), subscribing
+here is free - it just starts relaying the controller's own pushes. Otherwise, this
+server falls back to polling `?` itself (`MHS_STATE_POLL_MS`, default 250) for as long
+as at least one client is subscribed, and delivers the same notification either way.
+Both paths feed through the identical GrblLink.on_status hook.
 """
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from mcp.server.fastmcp import Context, FastMCP
+from pydantic import AnyUrl
 
-from .grbl_link import GrblCommandError, GrblLink, REALTIME_BYTES
+from .grbl_link import GrblLink, GrblStatus, REALTIME_BYTES
 from .parsing import parse_bracket_lines, parse_setting_description, parse_settings_dump
 
+logger = logging.getLogger("mhs2core")
+
 DEVICE_ID = os.environ.get("MHS_DEVICE_ID", "pico1")
+STATE_URI = f"device://{DEVICE_ID}/state"
+STATE_POLL_MS = int(os.environ.get("MHS_STATE_POLL_MS", "250"))
 
 # Standard grblHAL axis letter order; $100..$107 (steps-per-mm) tell us how many of
 # these N_AXIS actually has. See core/CLAUDE.md ("N_AXIS (3-8) and the A_AXIS...W_AXIS
 # symbols") and core/config.h.
 AXIS_LETTERS = ["X", "Y", "Z", "A", "B", "C", "U", "V"]
 
+# Sessions subscribed to each resource URI. Only STATE_URI ever has subscribers in this
+# slice. Module-level, like `mcp` itself below: over stdio there is exactly one client
+# per server process anyway, but this stays correct if that ever changes (SSE/HTTP,
+# proposal §4 uncertainty 5).
+_subscribers: dict[str, set] = {}
+_poll_task: asyncio.Task | None = None
+
 
 @dataclass
 class AppContext:
     link: GrblLink
+    hw_auto_report_active: bool = field(default=False)
 
 
 @asynccontextmanager
@@ -48,15 +86,102 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
             "MHS_SERIAL_PORT is not set - point it at the controller's USB serial "
             "port (e.g. COM6, /dev/ttyACM0) before starting mhs2core"
         )
-    link = GrblLink(port)
+    link = GrblLink(port, on_status=_notify_state_subscribers)
     await link.connect()
+    interval = await link.get_auto_report_interval()
+    app_ctx = AppContext(link=link, hw_auto_report_active=interval > 0)
+    if app_ctx.hw_auto_report_active:
+        logger.info("$481=%d already set - using grblHAL's own auto-report push", interval)
     try:
-        yield AppContext(link=link)
+        yield app_ctx
     finally:
+        global _poll_task
+        if _poll_task is not None:
+            _poll_task.cancel()
+            _poll_task = None
         await link.close()
 
 
 mcp = FastMCP("mhs2core", lifespan=app_lifespan)
+
+# mcp 1.x's low-level Server.get_capabilities() hardcodes resources.subscribe=False
+# regardless of whether a subscribe_resource() handler is registered underneath -
+# confirmed by reading its source (mcp.server.lowlevel.server). Without this patch a
+# spec-following client would never even try resources/subscribe, since the server
+# claims not to support it. Patched here rather than upstream since this project is
+# pinned to the 1.x line specifically for its stable FastMCP API (see README).
+_orig_get_capabilities = mcp._mcp_server.get_capabilities
+
+
+def _get_capabilities_with_subscribe(notification_options, experimental_capabilities):
+    caps = _orig_get_capabilities(notification_options, experimental_capabilities)
+    if caps.resources is not None:
+        caps.resources.subscribe = True
+    return caps
+
+
+mcp._mcp_server.get_capabilities = _get_capabilities_with_subscribe
+
+
+async def _notify_state_subscribers(status: GrblStatus) -> None:
+    """GrblLink.on_status hook: fan a new status report out to every subscriber."""
+    sessions = list(_subscribers.get(STATE_URI, ()))
+    dead = []
+    for session in sessions:
+        try:
+            await session.send_resource_updated(AnyUrl(STATE_URI))
+        except Exception:
+            dead.append(session)  # client gone without unsubscribing; prune it
+    for session in dead:
+        _subscribers.get(STATE_URI, set()).discard(session)
+
+
+async def _poll_state_loop(link: GrblLink) -> None:
+    """Fallback for when grblHAL's own auto-report isn't already turned on.
+
+    Requesting a status report feeds the same GrblLink.on_status hook a native push
+    would, so subscribers can't tell the difference except in timing/cadence.
+    """
+    while True:
+        try:
+            await link.request_status()
+        except Exception as e:
+            logger.warning("state poll failed: %s", e)
+        await asyncio.sleep(STATE_POLL_MS / 1000)
+
+
+def _ensure_polling(app_ctx: AppContext) -> None:
+    global _poll_task
+    if app_ctx.hw_auto_report_active:
+        return
+    if _poll_task is None or _poll_task.done():
+        _poll_task = asyncio.create_task(_poll_state_loop(app_ctx.link))
+
+
+def _maybe_stop_polling() -> None:
+    global _poll_task
+    if not _subscribers.get(STATE_URI) and _poll_task is not None:
+        _poll_task.cancel()
+        _poll_task = None
+
+
+@mcp._mcp_server.subscribe_resource()
+async def _on_subscribe(uri: AnyUrl) -> None:
+    uri_str = str(uri)
+    if uri_str != STATE_URI:
+        raise ValueError(f"{uri_str} does not support subscription in this build; only {STATE_URI} does")
+    session = mcp._mcp_server.request_context.session
+    app_ctx = mcp._mcp_server.request_context.lifespan_context
+    _subscribers.setdefault(uri_str, set()).add(session)
+    _ensure_polling(app_ctx)
+
+
+@mcp._mcp_server.unsubscribe_resource()
+async def _on_unsubscribe(uri: AnyUrl) -> None:
+    uri_str = str(uri)
+    session = mcp._mcp_server.request_context.session
+    _subscribers.get(uri_str, set()).discard(session)
+    _maybe_stop_polling()
 
 
 def _link(ctx: Context) -> GrblLink:
@@ -119,9 +244,9 @@ async def get_setting_description(device_id: str, n: int, ctx: Context) -> str:
 async def get_state(device_id: str, ctx: Context) -> dict:
     """Live status: machine state, position, overrides - from `?`.
 
-    Polled on each read for now, not yet pushed via resources/subscribe - see
-    MHS-PROPOSAL.md §2's note on grblHAL's auto-report mechanism for the intended
-    design; wiring that through is a near-term follow-up, not done in this slice.
+    Supports resources/subscribe - see this module's docstring for how pushes are
+    sourced (grblHAL's own auto-report if already on, this server's own polling
+    fallback otherwise). A plain read_resource call always polls fresh, regardless.
     """
     _check_device(device_id)
     status = await _link(ctx).request_status()
