@@ -18,18 +18,23 @@ something non-obvious, the same way `core/PLAN.md` is maintained in the sibling 
 
 ## Architecture
 
-Three files, one responsibility each:
+Four files, one responsibility each:
 
 - **`mhs2core/grbl_link.py`** - the transport. `GrblLink` is a long-lived asyncio
   connection to one controller, multiplexing three kinds of traffic on one serial port:
   line commands (answered by `ok`/`error:N`), realtime command bytes (no reply of their
   own), and `<...>` status reports (arrive asynchronously, whether requested or pushed
-  unprompted by the controller's own auto-report timer). Knows nothing about MCP.
+  unprompted by the controller's own auto-report timer). Reconnects on its own if the
+  connection drops (see below). Knows nothing about MCP.
 - **`mhs2core/parsing.py`** - pure functions turning grblHAL's handful of response shapes
-  (`[TAG:content]` bracket lines, `$n=value` settings dumps) into plain dicts. No I/O, easy
-  to unit-test without hardware (not yet done - see `PLAN.md`).
+  (`[TAG:content]` bracket lines, `$n=value` settings dumps) into plain dicts. No I/O.
+  Unit-tested (`tests/test_parsing.py`).
+- **`mhs2core/ownership.py`** - `ControlRegistry`, session-scoped exclusive control of the
+  motion/reboot-commanding tools. No I/O, no MCP - just in-memory bookkeeping keyed by
+  session object identity. Unit-tested (`tests/test_ownership.py`).
 - **`mhs2core/server.py`** - the MCP wiring: `FastMCP` resources and tools built on top of
-  a `GrblLink`, plus the `resources/subscribe` machinery for `.../state`.
+  a `GrblLink` and a `ControlRegistry`, plus the `resources/subscribe` machinery for
+  `.../state`.
 
 ## Conventions
 
@@ -64,11 +69,19 @@ Three files, one responsibility each:
   available over this serial link, and explicitly *not* a substitute for a physical E-stop
   circuit. Keep that distinction stated plainly in its docstring; don't let it read as more
   of a safety guarantee than it is.
+- **Safety-relevant tools are never gated by `ControlRegistry`.** `send_realtime_command`
+  and `emergency_stop` must stay callable by every session regardless of who holds the
+  ownership claim - see `ownership.py`'s module docstring. If you add a new tool, decide
+  deliberately whether it commands motion/state (gate it, like `move_axis`) or is a safety
+  control (never gate it), rather than defaulting either way.
+- **Two-session contention can't be tested against real hardware.** stdio transport is one
+  server process per client, so `scripts/ownership_test.py` can only prove the single-session
+  path. The rejection path (a *different* session's gated call while the claim is held) is
+  only covered by `tests/test_ownership.py`'s mocked-session unit tests - keep both when you
+  touch this, since each proves something the other structurally cannot.
 
 ## Known limitations (see `PLAN.md` for the fuller list)
 
-- **No ownership/exclusivity model.** Nothing stops two clients from sending conflicting
-  commands to the same controller at once.
 - **`capabilities` is axis-names-only** - no aux ports, spindle, or coolant channels yet.
 - **Cosmetic log noise on disconnect.** `pyserial-asyncio`'s own internal polling logs a
   `SerialException` traceback via asyncio's default exception handler at the moment a port
@@ -82,11 +95,14 @@ Three files, one responsibility each:
 
 ## Working effectively here
 
-- Set up: `python -m venv .venv && .venv\Scripts\pip install -e .` (Windows; adjust
+- Set up: `python -m venv .venv && .venv\Scripts\pip install -e ".[dev]"` (Windows; adjust
   activation for other shells). Run: `MHS_SERIAL_PORT=COM6 python -m mhs2core.server`.
-- There is no CI and no automated test suite yet (`PLAN.md` item 16) - `scripts/*.py` are
-  the only verification, and they need a real board attached. Say so plainly if you can't
-  run them, rather than claiming a change works.
+- `pytest -v` runs the unit suite (`tests/`) - no hardware needed, and this is what
+  `.github/workflows/test.yml` runs on every push and PR. It does not exercise
+  `grbl_link.py`'s serial multiplexing or anything else that needs a real connection - that
+  gap is still open (`PLAN.md` item 16).
+- `scripts/*.py` need a real board attached and are run manually, not in CI. Say so plainly
+  if you can't run them, rather than claiming a hardware-touching change works.
 - Settings numbers (`$n`) and status report field names are grblHAL's own external
   contract, not this project's - don't reinterpret them; grep `core/` for a setting's exact
   meaning before assuming what a `$n=value` does.

@@ -7,7 +7,15 @@ and `PLAN.md` for what's built, what was learned building it, and what's next.
 This first slice covers exactly the "suggested starting point" from that proposal, against
 one grblHAL/RP2040 controller: `info`, `capabilities`, `settings`, a setting's description,
 `state`, `run_gcode_line`, `move_axis`, `home`, `send_realtime_command`, and
-`emergency_stop`.
+`emergency_stop`, plus `acquire_control`/`release_control` (see below) and
+`enable_native_auto_report`.
+
+Only one MCP session may use the motion/reboot-commanding tools at a time -
+`run_gcode_line`, `move_axis`, `home`, `enable_native_auto_report` - once someone calls
+`acquire_control()`; other sessions' calls to those are rejected until it's released or
+expires from inactivity (`MHS_CLAIM_TIMEOUT_S`, default 300s). `send_realtime_command` and
+`emergency_stop` are never gated - every session can always use those. See
+`mhs2core/ownership.py`.
 
 `device://{id}/state` supports `resources/subscribe` — see `mhs2core/server.py`'s module
 docstring for how pushes are sourced (grblHAL's own `$481` auto-report if already turned on,
@@ -24,8 +32,11 @@ going quiet.
 
 ```
 python -m venv .venv
-.venv\Scripts\pip install -e .
+.venv\Scripts\pip install -e ".[dev]"
 ```
+
+(Drop `[dev]` if you only want to run the server, not the test suite - it just adds
+`pytest`/`pytest-asyncio`.)
 
 Pinned to `mcp<2` — the SDK's 2.x line renamed `FastMCP` to `MCPServer` and changed other
 APIs; this is built against the 1.x `FastMCP` decorator API.
@@ -37,8 +48,24 @@ set MHS_SERIAL_PORT=COM6
 .venv\Scripts\python -m mhs2core.server
 ```
 
+or, since `pip install -e .` also installs a console script:
+
+```
+set MHS_SERIAL_PORT=COM6
+.venv\Scripts\mhs2core
+```
+
 `MHS_DEVICE_ID` (default `pico1`) is the `{device_id}` this server answers to in every
 resource URI.
+
+## Tests
+
+```
+.venv\Scripts\pytest -v
+```
+
+Unit tests only - no hardware needed, and this is what `.github/workflows/test.yml` runs
+on every push and PR. See "Verifying against real hardware" below for the rest.
 
 ## Verifying against real hardware
 
@@ -66,4 +93,12 @@ own:
 ```
 .venv\Scripts\python scripts/reconnect_test.py COM6
 .venv\Scripts\python scripts/native_autoreport_test.py COM6
+```
+
+`scripts/ownership_test.py` verifies `acquire_control`/`release_control` end to end from
+one session's point of view (stdio transport can't produce a genuine two-session contention
+test - `tests/test_ownership.py`'s unit tests cover that instead, with mocked sessions):
+
+```
+.venv\Scripts\python scripts/ownership_test.py COM6
 ```

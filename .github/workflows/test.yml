@@ -1,0 +1,27 @@
+name: tests
+
+# Unit tests only - tests/ mocks everything that touches hardware (ownership.py's
+# session bookkeeping, the pure parsers in parsing.py and GrblStatus.parse()). The
+# scripts/*.py hardware scripts need a real grblHAL controller on a serial port and
+# are run manually - see README.md and PLAN.md.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install
+        run: pip install -e ".[dev]"
+
+      - name: Test
+        run: pytest -v

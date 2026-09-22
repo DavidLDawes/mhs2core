@@ -6,7 +6,7 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-22 (reconnection + native auto-report landed).
+Last updated 2026-09-22 (ownership model, tests + CI, and packaging landed).
 
 | # | Item | Status |
 |---|---|---|
@@ -22,11 +22,11 @@ Last updated 2026-09-22 (reconnection + native auto-report landed).
 | 10 | `run_gcode_program` + `device://{id}/jobs/{job_id}` + progress | **not started** |
 | 11 | Reconnect-after-disconnect (planned or unplanned) | **done**, verified on hardware |
 | 12 | A deliberate flow to turn on `$481` native push (survives its own reboot) | **done**, verified on hardware |
-| 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **not started** |
+| 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports (incl. the `async` bit), spindle, coolant (proposal §4 uncertainty 2) | **not started** |
 | 15 | Safety/elicitation model for physical actuation (proposal §4 uncertainties 3-4) | **not started** |
-| 16 | Automated tests + CI | **not started** |
-| 17 | Packaging: console-script entry point | **not started** |
+| 16 | Automated tests + CI | **mostly done** — `ownership.py`, `parsing.py`, `GrblStatus.parse()` unit-tested (26 tests) + GitHub Actions; `grbl_link.py`'s multiplexing logic still untested without hardware |
+| 17 | Packaging: console-script entry point | **done** |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -110,18 +110,54 @@ surfaced this, since the logic looks correct until you trace which coroutine is
 actually waiting on the queue at the moment of disconnect. Fixed by only enqueueing
 the sentinel when `_cmd_lock.locked()` - i.e. a command is genuinely in flight.
 
+### Ownership/exclusivity model (item 13)
+
+`mhs2core/ownership.py`'s `ControlRegistry` implements the proposal's first listed
+option (acquire/release), chosen over first-connected-wins (too weak - nothing stops
+a second client jumping in) or a full external arbiter (more machinery than justified
+before there's more than one client transport to arbitrate between). Gates exactly
+the tools that command motion or a disruptive reboot: `run_gcode_line`, `move_axis`,
+`home`, `enable_native_auto_report`. Deliberately does **not** gate
+`send_realtime_command` or `emergency_stop` - every session can always use those,
+regardless of who holds the claim; a safety control must never depend on having
+claimed the machine first. A claim expires after `MHS_CLAIM_TIMEOUT_S` (default 300s)
+of no gated call from its owner, since MCP's stdio transport gives no clean "session
+closed" signal to release it deterministically otherwise.
+
+Two verification paths, because stdio transport (one server process per client) makes
+genuine two-session contention untestable against real hardware:
+
+- `scripts/ownership_test.py` proves the real, end-to-end plumbing from one session's
+  point of view against the bench board: acquire → gated tool works → release → gated
+  tool still works (nobody holds it) → the ungated tool works throughout regardless.
+- `tests/test_ownership.py` (10 unit tests, mocked session objects - see item 16)
+  covers what the hardware script structurally can't: the actual rejection path when
+  a *different* session tries to act while the claim is held, idempotent
+  re-acquisition, non-owner release being a harmless no-op, and expiry.
+
+### Tests + CI (item 16)
+
+`tests/` now covers everything that's pure enough to test without hardware:
+`ownership.py`'s `ControlRegistry` (mocked sessions - the only way to exercise
+rejection at all, see above), `parsing.py`'s three parsers, and
+`GrblStatus.parse()` - 26 tests, fixtures built from real captured hardware output
+rather than invented examples. `.github/workflows/test.yml` runs them on every push
+and PR. Confirmed passing both locally and in a fresh Ubuntu container matching what
+CI actually runs (not just "should work on Linux too").
+
+Still not covered: `grbl_link.py`'s actual multiplexing logic (line replies vs.
+realtime vs. status reports vs. disconnect, arriving interleaved on one stream) - that
+needs a mocked serial transport, not just pure functions, and hasn't been built yet.
+
+### Packaging (item 17)
+
+`pyproject.toml` now has a `[project.scripts]` entry (`mhs2core = "mhs2core.server:main"`)
+and a `dev` extra (`pip install -e ".[dev]"`) for `pytest`/`pytest-asyncio`.
+
 ## What's next
 
 Roughly in the order it'd make sense to tackle them - each is independent, so this
 isn't a strict sequence:
-
-### Ownership/exclusivity model (item 13)
-
-Still completely unaddressed, as flagged in the proposal's uncertainty #1. Nothing
-today stops two MCP clients (or an MCP client and a human on a terminal) from issuing
-conflicting commands to the same controller at once. Needs a decision (acquire/
-release, first-connected-wins, or an external arbiter) before this is used for
-anything beyond one client at a time on a bench.
 
 ### Richer capability manifest (item 14)
 
@@ -149,18 +185,10 @@ Whether and how to add a soft-limit-style confirmation step (elicitation vs. a
 two-step propose-then-confirm tool pattern) is still open per uncertainty #4 - no
 client-support survey has been done.
 
-### Tests and CI (item 16)
+### The remaining piece of item 16: `grbl_link.py`'s multiplexing logic
 
-Everything verified so far has been manual, ad hoc hardware scripts
-(`scripts/smoke_test.py`, `scripts/subscribe_test.py`) - useful, and they're kept in
-the repo for reruns, but there's no automated suite and no CI. `parsing.py` in
-particular is pure and cheap to unit-test without hardware at all; that's the obvious
-first piece. A mocked-serial-port test of `grbl_link.py`'s multiplexing logic (line
-replies vs. realtime vs. status reports arriving interleaved) would catch regressions
-there without needing the bench board for every change.
-
-### Packaging (item 17)
-
-`main()` exists in `server.py` but there's no `[project.scripts]` entry in
-`pyproject.toml`, so it's only runnable via `python -m mhs2core.server`. Minor, but
-worth doing before this goes anywhere near a real install.
+A mocked-serial-port test of the reader loop's demultiplexing (line replies vs.
+realtime vs. status reports vs. a mid-command disconnect, arriving interleaved on one
+stream) would catch regressions there without needing the bench board for every
+change - the kind of test that would have caught the stale-sentinel bug (see items
+11-12 above) without needing real hardware to reproduce it.

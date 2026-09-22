@@ -43,6 +43,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -51,6 +52,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
 from .grbl_link import GrblLink, GrblLinkError, GrblStatus, REALTIME_BYTES
+from .ownership import ControlRegistry
 from .parsing import parse_bracket_lines, parse_setting_description, parse_settings_dump
 
 logger = logging.getLogger("mhs2core")
@@ -58,6 +60,10 @@ logger = logging.getLogger("mhs2core")
 DEVICE_ID = os.environ.get("MHS_DEVICE_ID", "pico1")
 STATE_URI = f"device://{DEVICE_ID}/state"
 STATE_POLL_MS = int(os.environ.get("MHS_STATE_POLL_MS", "250"))
+CLAIM_TIMEOUT_S = float(os.environ.get("MHS_CLAIM_TIMEOUT_S", "300"))
+
+# Who may currently call the motion/reboot-commanding tools - see ownership.py.
+_control = ControlRegistry(timeout_s=CLAIM_TIMEOUT_S)
 
 # Standard grblHAL axis letter order; $100..$107 (steps-per-mm) tell us how many of
 # these N_AXIS actually has. See core/CLAUDE.md ("N_AXIS (3-8) and the A_AXIS...W_AXIS
@@ -292,8 +298,33 @@ async def get_state(device_id: str, ctx: Context) -> dict:
 # ------------------------------------------------------------------------------- tools
 
 @mcp.tool()
+async def acquire_control(ctx: Context) -> str:
+    """Claim exclusive use of the motion/reboot-commanding tools for this session:
+    run_gcode_line, move_axis, home, enable_native_auto_report. While held, other
+    sessions' calls to those are rejected. Idempotent for the session that already
+    holds it (returns the same token rather than erroring); raises if another
+    session holds it. A claim with no gated call from its session for
+    MHS_CLAIM_TIMEOUT_S (default 300s) expires on its own.
+
+    Does NOT gate send_realtime_command or emergency_stop - every session can always
+    use those, regardless of who holds this claim. A safety control should never
+    depend on having claimed the machine first.
+    """
+    return _control.acquire(ctx.request_context.session, secrets.token_hex(8))
+
+
+@mcp.tool()
+async def release_control(ctx: Context) -> str:
+    """Release this session's claim from acquire_control(), if it holds one.
+    Harmless (not an error) if this session doesn't currently hold it - a session
+    can't release someone else's claim this way."""
+    return "released" if _control.release(ctx.request_context.session) else "not held by this session"
+
+
+@mcp.tool()
 async def run_gcode_line(line: str, ctx: Context) -> str:
     """Send exactly one G-code or `$`-command line and wait for ok/error."""
+    _control.require(ctx.request_context.session)
     await _link(ctx).send_command(line)
     return "ok"
 
@@ -312,6 +343,7 @@ async def move_axis(
     rate. Sends G90/G91 first so the result doesn't depend on whatever distance mode
     was last left in.
     """
+    _control.require(ctx.request_context.session)
     axis = axis.upper()
     if axis not in AXIS_LETTERS:
         raise ValueError(f"unknown axis {axis!r}; expected one of {AXIS_LETTERS}")
@@ -334,6 +366,7 @@ async def home(ctx: Context, axes: str | None = None) -> str:
     availability depends on the board's homing configuration - not guaranteed on
     every setup.
     """
+    _control.require(ctx.request_context.session)
     line = "$H" if axes is None else f"$H{axes.upper()}"
     await _link(ctx).send_command(line)
     return "ok"
@@ -376,6 +409,7 @@ async def enable_native_auto_report(ms: int, ctx: Context) -> str:
     lost, exactly as after a power cycle. Once applied, .../state subscribers get
     grblHAL's own push directly instead of this server polling `?` on their behalf.
     """
+    _control.require(ctx.request_context.session)
     app_ctx = ctx.request_context.lifespan_context
     link = app_ctx.link
     await link.set_auto_report_interval(ms)
