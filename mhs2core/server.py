@@ -50,7 +50,7 @@ from dataclasses import dataclass, field
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
-from .grbl_link import GrblLink, GrblStatus, REALTIME_BYTES
+from .grbl_link import GrblLink, GrblLinkError, GrblStatus, REALTIME_BYTES
 from .parsing import parse_bracket_lines, parse_setting_description, parse_settings_dump
 
 logger = logging.getLogger("mhs2core")
@@ -86,7 +86,11 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
             "MHS_SERIAL_PORT is not set - point it at the controller's USB serial "
             "port (e.g. COM6, /dev/ttyACM0) before starting mhs2core"
         )
-    link = GrblLink(port, on_status=_notify_state_subscribers)
+    link = GrblLink(
+        port,
+        on_status=_notify_state_subscribers,
+        on_connection_change=_on_connection_change,
+    )
     await link.connect()
     interval = await link.get_auto_report_interval()
     app_ctx = AppContext(link=link, hw_auto_report_active=interval > 0)
@@ -134,6 +138,25 @@ async def _notify_state_subscribers(status: GrblStatus) -> None:
             dead.append(session)  # client gone without unsubscribing; prune it
     for session in dead:
         _subscribers.get(STATE_URI, set()).discard(session)
+
+
+async def _on_connection_change(connected: bool) -> None:
+    """GrblLink.on_connection_change hook.
+
+    Only the disconnect side needs to do anything here: once GrblLink reconnects,
+    the existing polling loop (which already tolerates a "not connected" error from
+    request_status() and just retries) or grblHAL's own auto-report push (which
+    resumes on its own after a reboot, since $481 is persisted in NVS) each deliver a
+    fresh status the normal way. This just makes the gap itself visible rather than
+    silent - MHS-PROPOSAL.md §3 called out surfacing "device disconnected" as a
+    resource state change specifically, instead of a subscriber just seeing nothing
+    and not knowing why.
+    """
+    if connected:
+        logger.info("reconnected to %s", DEVICE_ID)
+    else:
+        logger.warning("disconnected from %s", DEVICE_ID)
+        await _notify_state_subscribers(GrblStatus(state="Disconnected"))
 
 
 async def _poll_state_loop(link: GrblLink) -> None:
@@ -246,10 +269,19 @@ async def get_state(device_id: str, ctx: Context) -> dict:
 
     Supports resources/subscribe - see this module's docstring for how pushes are
     sourced (grblHAL's own auto-report if already on, this server's own polling
-    fallback otherwise). A plain read_resource call always polls fresh, regardless.
+    fallback otherwise). A plain read_resource call always polls fresh, regardless -
+    except while disconnected, when there is nothing to poll; reports a synthetic
+    "Disconnected" state instead of raising, so a client sees why rather than an
+    opaque error.
     """
     _check_device(device_id)
-    status = await _link(ctx).request_status()
+    link = _link(ctx)
+    if not link.connected:
+        return {"state": "Disconnected", "machine_position": None, "fields": {}}
+    try:
+        status = await link.request_status()
+    except GrblLinkError:
+        return {"state": "Disconnected", "machine_position": None, "fields": {}}
     return {
         "state": status.state,
         "machine_position": status.machine_position,
@@ -331,6 +363,38 @@ async def emergency_stop(ctx: Context) -> str:
     """
     await _link(ctx).send_realtime("reset")
     return "sent"
+
+
+@mcp.tool()
+async def enable_native_auto_report(ms: int, ctx: Context) -> str:
+    """Turn grblHAL's own `$481` auto-report push on (ms > 0) or off (ms = 0).
+
+    `$481` is genuinely reboot-required (see grbl_link.py's set_auto_report_interval()
+    docstring), so this sets it, sends a real hardware reboot to apply it, and waits
+    for this server's link to reconnect (it does so automatically) before returning -
+    expect this call to take several seconds. Homing status and any unsaved state are
+    lost, exactly as after a power cycle. Once applied, .../state subscribers get
+    grblHAL's own push directly instead of this server polling `?` on their behalf.
+    """
+    app_ctx = ctx.request_context.lifespan_context
+    link = app_ctx.link
+    await link.set_auto_report_interval(ms)
+    await link.reboot()
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 20
+    while not link.connected and loop.time() < deadline:
+        await asyncio.sleep(0.2)
+    if not link.connected:
+        raise GrblLinkError("did not reconnect within 20s after $REBOOT")
+    app_ctx.hw_auto_report_active = ms > 0
+    global _poll_task
+    if app_ctx.hw_auto_report_active:
+        if _poll_task is not None:
+            _poll_task.cancel()
+            _poll_task = None
+    else:
+        _ensure_polling(app_ctx)  # ms=0: fall back to polling if still subscribed
+    return f"$481={ms} applied and reconnected"
 
 
 def main() -> None:

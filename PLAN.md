@@ -6,7 +6,7 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-22.
+Last updated 2026-09-22 (reconnection + native auto-report landed).
 
 | # | Item | Status |
 |---|---|---|
@@ -20,8 +20,8 @@ Last updated 2026-09-22.
 | 8 | `set_setting(id, value)` tool | **not started** |
 | 9 | `jog(axis, distance, feed_rate)` tool | **not started** |
 | 10 | `run_gcode_program` + `device://{id}/jobs/{job_id}` + progress | **not started** |
-| 11 | Reconnect-after-disconnect (planned or unplanned) | **not started** |
-| 12 | A deliberate flow to turn on `$481` native push (survives its own reboot) | **not started** |
+| 11 | Reconnect-after-disconnect (planned or unplanned) | **done**, verified on hardware |
+| 12 | A deliberate flow to turn on `$481` native push (survives its own reboot) | **done**, verified on hardware |
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **not started** |
 | 14 | Richer capability manifest: aux ports (incl. the `async` bit), spindle, coolant (proposal §4 uncertainty 2) | **not started** |
 | 15 | Safety/elicitation model for physical actuation (proposal §4 uncertainties 3-4) | **not started** |
@@ -76,23 +76,44 @@ in mind for anything that touches this again:
   against an otherwise-working implementation. Worth checking again if this project
   ever moves off the 1.x pin.
 
+### Reconnection resilience + the native auto-report flow (items 11-12)
+
+`GrblLink` now owns a supervisor task that keeps the connection alive: it detects a
+drop (unplugged, a driver-triggered reset, a deliberate `$REBOOT`) and reconnects with
+backoff (`RECONNECT_BACKOFF`, 0.5s/1s/2s/5s, repeating), all without the server process
+restarting. `on_connection_change` surfaces the drop as a synthetic `"Disconnected"`
+`.../state` update (`MHS-PROPOSAL.md` §3 asked for exactly this - "surface 'device
+disconnected' as a resource state change rather than hang a pending call") and
+`get_state()` returns that synthetic state on a plain read too, instead of raising.
+Verified on hardware with `scripts/reconnect_test.py`: subscribes, triggers a real
+`$REBOOT`, confirms the Disconnected notification arrives, confirms `.../state`
+reports a real state again once reconnected, and confirms a plain command succeeds
+afterward - not just that `connected` flips back to `True`.
+
+This unblocked the `enable_native_auto_report(ms)` tool - sets `$481`, reboots, waits
+for the (now-automatic) reconnect, and switches `.../state` subscribers from this
+server's polling to grblHAL's own push (or back, for `ms=0`). Verified on hardware
+round-trip with `scripts/native_autoreport_test.py`: polling → native push → polling
+again → unsubscribe stops delivery, `$481` left back at its starting value of 0.
+
+**A real bug was found and fixed while verifying this**, not just while reading code:
+`_mark_disconnected()` unconditionally enqueued a "disconnected" sentinel reply for
+whatever `send_command()` might be waiting on it. `reboot()` doesn't go through
+`send_command()` (there's no reply worth awaiting once a reboot is already
+in-flight) - so when *it* triggered the disconnect, that sentinel had nothing to
+consume it and sat in the reply queue. The *next*, unrelated `send_command()` call
+picked it up instead of its own real reply, reporting a spurious disconnect for a
+command that had actually succeeded normally on the reconnected link. Caught by
+`scripts/native_autoreport_test.py`'s second `enable_native_auto_report(0)` call
+failing right after the first one succeeded - a plain code read would not have
+surfaced this, since the logic looks correct until you trace which coroutine is
+actually waiting on the queue at the moment of disconnect. Fixed by only enqueueing
+the sentinel when `_cmd_lock.locked()` - i.e. a command is genuinely in flight.
+
 ## What's next
 
 Roughly in the order it'd make sense to tackle them - each is independent, so this
 isn't a strict sequence:
-
-### Reconnection resilience (items 11-12)
-
-`GrblLink` has no reconnect logic at all right now: if the board disconnects for any
-reason (unplugged, a driver-triggered reset, or a deliberate `$REBOOT`), the reader
-loop dies and the link is unusable until the whole server process restarts. This
-blocks two things directly:
-
-- A deliberate `enable_native_auto_report(ms)` flow (set `$481`, `$REBOOT`, then
-  reconnect and resume serving) - the natural way to let an operator turn on
-  grblHAL's own push instead of always falling back to polling.
-- General robustness - USB CDC devices do drop, and `MHS-PROPOSAL.md` §3 flagged this
-  as needing "a real reconnect/backoff strategy" from the start.
 
 ### Ownership/exclusivity model (item 13)
 

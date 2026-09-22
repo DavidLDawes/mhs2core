@@ -38,12 +38,24 @@ Three files, one responsibility each:
   to `MCPServer` and changed other APIs. Re-evaluate this pin deliberately, not
   incidentally, if a dependency update ever wants to pull in 2.x.
 - **Verify against the real bench hardware, not just imports.** This project's own history
-  (see `PLAN.md`) has already caught two things a code read alone would have missed: `$481`
-  turned out to need a real hardware reboot to take effect (not even a soft reset), and the
-  `mcp` SDK hardcodes `resources.subscribe: false` regardless of registered handlers. Add a
-  script under `scripts/` that drives the server the way a real MCP client does (stdio
-  subprocess, `mcp.client.stdio` + `ClientSession`) for anything that touches hardware
-  behavior, and run it before calling a change done.
+  (see `PLAN.md`) has already caught three things a code read alone would have missed: `$481`
+  turned out to need a real hardware reboot to take effect (not even a soft reset), the
+  `mcp` SDK hardcodes `resources.subscribe: false` regardless of registered handlers, and a
+  disconnect sentinel meant for one in-flight command could be silently consumed by the next,
+  unrelated one instead. Add a script under `scripts/` that drives the server the way a real
+  MCP client does (stdio subprocess, `mcp.client.stdio` + `ClientSession`) for anything that
+  touches hardware behavior, and run it before calling a change done. A hardware test that
+  runs two related operations back to back (not just one) is what caught the third bug above -
+  prefer that shape when a change touches state that could leak between calls.
+- **`GrblLink` reconnects on its own.** A supervisor task detects a drop (unplugged, a
+  driver-triggered reset, `reboot()`) and retries the same port with backoff
+  (`RECONNECT_BACKOFF`) until it reopens; callers don't need to recreate a `GrblLink` after a
+  disconnect. `_mark_disconnected()` only enqueues its "disconnected" reply sentinel when
+  `_cmd_lock.locked()` - i.e. an actual `send_command()` is waiting on it right now. Keep that
+  guard if you touch this: without it, a disconnect that happens with nothing in flight (e.g.
+  from `reboot()`, which doesn't go through `send_command()`) leaves the sentinel to be
+  wrongly consumed by whatever unrelated command runs next after reconnecting - a real bug,
+  found and fixed this way (see `PLAN.md`).
 - Scope honestly. `capabilities`, `home`'s selective-axis support, and the `.../state`
   subscribe path are all deliberately thinner than the full design in `MHS-PROPOSAL.md` -
   each says so in its own docstring, with a pointer to what's deferred and why. Match that
@@ -55,13 +67,14 @@ Three files, one responsibility each:
 
 ## Known limitations (see `PLAN.md` for the fuller list)
 
-- **No reconnection logic.** If the controller disconnects for any reason - unplugged, a
-  driver-triggered reset, a deliberate `$REBOOT` - `GrblLink`'s reader loop dies and the
-  link is unusable until the server process restarts. This blocks a "turn on grblHAL's
-  native auto-report push" flow, since doing that requires triggering (and surviving) a
-  real reboot.
 - **No ownership/exclusivity model.** Nothing stops two clients from sending conflicting
   commands to the same controller at once.
+- **`capabilities` is axis-names-only** - no aux ports, spindle, or coolant channels yet.
+- **Cosmetic log noise on disconnect.** `pyserial-asyncio`'s own internal polling logs a
+  `SerialException` traceback via asyncio's default exception handler at the moment a port
+  drops, on top of (not instead of) `GrblLink` handling the same drop cleanly. Harmless -
+  reconnection still proceeds correctly - but noisy; squelching it would need a custom
+  asyncio loop exception handler, not done yet.
 - **Single device, single session assumed.** `DEVICE_ID` is one fixed value from an
   environment variable; the `_subscribers` registry is written to support multiple sessions
   correctly (a set per URI) but stdio transport only ever has one client per server process

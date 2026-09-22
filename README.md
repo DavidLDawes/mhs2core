@@ -11,8 +11,14 @@ one grblHAL/RP2040 controller: `info`, `capabilities`, `settings`, a setting's d
 
 `device://{id}/state` supports `resources/subscribe` — see `mhs2core/server.py`'s module
 docstring for how pushes are sourced (grblHAL's own `$481` auto-report if already turned on,
-this server's own polling fallback otherwise, since turning `$481` on requires a real
-hardware reboot this server won't trigger on your behalf).
+this server's own polling fallback otherwise). The `enable_native_auto_report(ms)` tool turns
+`$481` on (or off) deliberately - it sets the setting, triggers the real hardware reboot
+`$481` needs to take effect, and waits for the reconnect.
+
+The underlying serial link (`GrblLink`) reconnects on its own if the controller disconnects
+for any reason - unplugged, a driver-triggered reset, or that reboot - with backoff, and
+surfaces the gap to `.../state` subscribers as a `"Disconnected"` state rather than just
+going quiet.
 
 ## Setup
 
@@ -51,4 +57,13 @@ stops them.
 
 ```
 .venv\Scripts\python scripts/subscribe_test.py COM6
+```
+
+`scripts/reconnect_test.py` and `scripts/native_autoreport_test.py` verify the reconnection
+behavior specifically - both trigger a real `$REBOOT` and confirm the link recovers on its
+own:
+
+```
+.venv\Scripts\python scripts/reconnect_test.py COM6
+.venv\Scripts\python scripts/native_autoreport_test.py COM6
 ```

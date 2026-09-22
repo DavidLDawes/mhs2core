@@ -18,6 +18,13 @@ server and multiplexes three kinds of traffic on one serial port:
 Only one line command may be in flight at a time (the controller's line parser is
 strictly synchronous), enforced here with a lock. Realtime bytes and `?` may be sent
 at any time, including while a line command is outstanding.
+
+This link also reconnects on its own if the controller disconnects - unplugged, a
+driver-triggered reset, or a deliberate `reboot()` (see `set_auto_report_interval()`) -
+retrying the same port with backoff until it comes back. Confirmed on hardware across
+several `$REBOOT` cycles that a Pico re-enumerates as the same COM port on a given PC,
+which is what makes "just keep retrying this port" a reasonable strategy rather than a
+port-discovery problem.
 """
 
 from __future__ import annotations
@@ -42,7 +49,12 @@ REALTIME_BYTES = {
     "jog_cancel": b"\x85",  # CMD_JOG_CANCEL
 }
 
+# Reconnect backoff schedule (seconds); the last value repeats for as long as the
+# port stays unavailable.
+RECONNECT_BACKOFF = (0.5, 1.0, 2.0, 5.0)
+
 _STATUS_RE = re.compile(r"^<([A-Za-z]+)\|(.*)>$")
+_DISCONNECTED_REPLY = "__disconnected__"
 
 
 class GrblLinkError(Exception):
@@ -87,13 +99,18 @@ class GrblStatus:
 
 
 class GrblLink:
-    """One open connection to one grblHAL controller.
+    """One connection to one grblHAL controller - reconnects on its own if it drops.
 
     `on_status`, if given, is awaited (as its own task, so a slow subscriber can never
     stall the reader loop) every time a *new* status report is parsed - whether it was
     requested with `request_status()` or arrived unprompted, pushed by the
     controller's own auto-report timer (`$481`, see `set_auto_report_interval()`).
     That is the hook `resources/subscribe` on `.../state` is built on.
+
+    `on_connection_change`, if given, is awaited with `True` right after a (re)connect
+    and `False` right after a disconnect is detected - meant for surfacing "device
+    disconnected" as a resource state change (`MHS-PROPOSAL.md` §3) rather than
+    leaving callers to discover it only when their next command times out.
     """
 
     def __init__(
@@ -101,31 +118,96 @@ class GrblLink:
         port: str,
         baud: int = BAUD,
         on_status: Callable[[GrblStatus], Awaitable[None]] | None = None,
+        on_connection_change: Callable[[bool], Awaitable[None]] | None = None,
     ):
         self.port = port
         self.baud = baud
         self._on_status = on_status
+        self._on_connection_change = on_connection_change
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._reader_task: asyncio.Task | None = None
+        self._supervisor_task: asyncio.Task | None = None
+        self._closing = False
         self._cmd_lock = asyncio.Lock()
         self._pending_lines: list[str] = []
         self._reply_queue: asyncio.Queue[tuple[list[str], str]] = asyncio.Queue()
         self._status_waiters: list[asyncio.Future[GrblStatus]] = []
+        self.connected = False
         self.latest_status: GrblStatus | None = None
         self.latest_alarm: str | None = None
 
     async def connect(self) -> None:
-        self._reader, self._writer = await serial_asyncio.open_serial_connection(
-            url=self.port, baudrate=self.baud
-        )
-        self._reader_task = asyncio.create_task(self._reader_loop())
+        """Open the connection. Raises if this first attempt fails - fail fast at
+        startup rather than retrying silently against a port that was never right.
+        Once open, a background task takes over reconnecting on any later drop."""
+        await self._open_once()
+        self._supervisor_task = asyncio.create_task(self._supervise())
 
     async def close(self) -> None:
+        self._closing = True
+        if self._supervisor_task is not None:
+            self._supervisor_task.cancel()
+            try:
+                await self._supervisor_task
+            except asyncio.CancelledError:
+                pass
         if self._reader_task is not None:
             self._reader_task.cancel()
         if self._writer is not None:
             self._writer.close()
+
+    async def _open_once(self) -> None:
+        self._reader, self._writer = await serial_asyncio.open_serial_connection(
+            url=self.port, baudrate=self.baud
+        )
+        self._reader_task = asyncio.create_task(self._reader_loop())
+        self.connected = True
+        if self._on_connection_change is not None:
+            asyncio.create_task(self._on_connection_change(True))
+
+    async def _supervise(self) -> None:
+        """Own the reader task's whole lifetime: whenever it ends without this link
+        having been deliberately closed, treat that as a drop and reconnect."""
+        while not self._closing:
+            assert self._reader_task is not None
+            try:
+                await self._reader_task
+            except asyncio.CancelledError:
+                return  # close() cancelled it deliberately
+            if self._closing:
+                return
+            self._mark_disconnected()
+            delay_schedule = iter(RECONNECT_BACKOFF)
+            while not self._closing:
+                try:
+                    await self._open_once()
+                    break
+                except asyncio.CancelledError:
+                    return
+                except Exception:
+                    # Any failure to reopen (port busy, not yet re-enumerated, ...) -
+                    # back off and try again rather than giving up on the link.
+                    delay = next(delay_schedule, RECONNECT_BACKOFF[-1])
+                    await asyncio.sleep(delay)
+
+    def _mark_disconnected(self) -> None:
+        self.connected = False
+        self._writer = None
+        self._pending_lines = []
+        self._fail_waiters(GrblLinkError("disconnected"))
+        # Only wake a send_command() that is actually waiting right now (the lock is
+        # held while one is in flight). A disconnect with no command in flight - e.g.
+        # reboot() itself, which doesn't go through send_command() - must NOT enqueue
+        # a sentinel here: with nothing to consume it immediately, it would sit in
+        # the queue and be wrongly handed to the next, unrelated send_command() as
+        # if *that* command had failed. Confirmed this bug on hardware: a command
+        # sent right after a reconnect picked up a stale sentinel from the reboot
+        # that preceded it.
+        if self._cmd_lock.locked():
+            self._reply_queue.put_nowait(([], _DISCONNECTED_REPLY))
+        if self._on_connection_change is not None:
+            asyncio.create_task(self._on_connection_change(False))
 
     async def _reader_loop(self) -> None:
         assert self._reader is not None
@@ -133,15 +215,15 @@ class GrblLink:
             while True:
                 raw = await self._reader.readline()
                 if not raw:
-                    break
+                    break  # EOF: the port went away
                 line = raw.decode(errors="replace").strip("\r\n")
                 if not line:
                     continue
                 self._handle_line(line)
         except asyncio.CancelledError:
-            pass
-        except Exception as e:  # link dropped mid-read (unplugged, etc.)
-            self._fail_waiters(GrblLinkError(f"serial link failed: {e}"))
+            raise  # let the supervisor tell a deliberate close from a real drop
+        except Exception:
+            pass  # any other read failure (unplugged, etc.) - falls through, same as EOF
 
     def _handle_line(self, line: str) -> None:
         if line.startswith("<") and line.endswith(">"):
@@ -178,7 +260,7 @@ class GrblLink:
 
     async def send_command(self, line: str, timeout: float = 30.0) -> list[str]:
         """Send one line command, wait for its ok/error, return the lines before it."""
-        if self._writer is None:
+        if not self.connected or self._writer is None:
             raise GrblLinkError("not connected")
         payload = (line.rstrip("\r\n") + "\n").encode()
         async with self._cmd_lock:
@@ -188,13 +270,15 @@ class GrblLink:
                 output, reply = await asyncio.wait_for(self._reply_queue.get(), timeout)
             except asyncio.TimeoutError as e:
                 raise GrblLinkError(f"no reply to {line!r} within {timeout}s") from e
+        if reply == _DISCONNECTED_REPLY:
+            raise GrblLinkError(f"disconnected while waiting for a reply to {line!r}")
         if reply.startswith("error:"):
             raise GrblCommandError(line.strip(), reply, output)
         return output
 
     async def send_realtime(self, name: str) -> None:
         """Send a realtime command byte. No reply of its own on this channel."""
-        if self._writer is None:
+        if not self.connected or self._writer is None:
             raise GrblLinkError("not connected")
         try:
             data = REALTIME_BYTES[name]
@@ -207,7 +291,7 @@ class GrblLink:
 
     async def request_status(self, timeout: float = 3.0) -> GrblStatus:
         """Send `?` and wait for the status report it triggers."""
-        if self._writer is None:
+        if not self.connected or self._writer is None:
             raise GrblLinkError("not connected")
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[GrblStatus] = loop.create_future()
@@ -233,10 +317,8 @@ class GrblLink:
         Confirmed on hardware: this setting is genuinely reboot-required, not just
         marked that way - writing it has NO effect on the running controller, not
         even across a soft reset (ctrl-X). Only `reboot()` (`$REBOOT`, a real
-        hardware reboot via the driver's `hal.reboot()`) picks up the new value,
-        and that drops this link's serial connection - the controller's USB CDC
-        device disconnects and re-enumerates. This method does not call reboot()
-        for you; do that deliberately, and reconnect afterward.
+        hardware reboot via the driver's `hal.reboot()`) picks up the new value.
+        This method does not call reboot() for you; do that deliberately afterward.
         """
         await self.send_command(f"$481={ms}")
 
@@ -244,14 +326,14 @@ class GrblLink:
         """`$REBOOT`: a real hardware reboot via the driver's `hal.reboot()`.
 
         This is what makes a changed `$481` take effect (see set_auto_report_interval()
-        above) - and it drops this link's connection. The controller's USB CDC device
-        disconnects and re-enumerates; this link does not reconnect on its own, and
-        should be discarded (reconnect with a fresh GrblLink instead). Homing status
-        and any unsaved state are lost, exactly as after a power cycle.
+        above). It drops this link's connection - the controller's USB CDC device
+        disconnects and re-enumerates - but this link reconnects on its own once it
+        comes back (see the class docstring); no need to discard and recreate it.
+        Homing status and any unsaved state are lost, exactly as after a power cycle.
 
         Deliberately does not go through send_command(): the port can vanish before
         (or instead of) an `ok` ever arrives, and there is no reply worth waiting for
-        once nothing here will be reused.
+        given the disconnect that follows either way.
         """
         if self._writer is None:
             raise GrblLinkError("not connected")
