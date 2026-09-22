@@ -1,0 +1,145 @@
+# mhs2core: status and plan
+
+Living document tracking what's built against `MHS-PROPOSAL.md`'s design, what was
+learned along the way, and what's next. See `MHS-PROPOSAL.md` for the design itself and
+its numbered uncertainties (§4); this file tracks execution against it.
+
+## Status
+
+Last updated 2026-09-22.
+
+| # | Item | Status |
+|---|---|---|
+| 1 | Design proposal, synthesized from two drafts (`MHS-PROPOSAL.md`) | **done** |
+| 2 | Project scaffolding: `pyproject.toml`, `.venv`, `mcp<2` + `pyserial`/`pyserial-asyncio` | **done** |
+| 3 | `grbl_link.py`: async serial link reusing `core/test/serial_bridge.py`'s protocol | **done**, verified on hardware |
+| 4 | `parsing.py`: `$I`/`$$`/`$SED=n` response parsing | **done** |
+| 5 | Proposal's "suggested starting point" — all 9 resources/tools | **done**, verified on hardware |
+| 6 | `resources/subscribe` on `device://{id}/state` | **done**, verified on hardware both ways (native push and polling fallback) |
+| 7 | `device://{id}/alarms`, `device://{id}/errors` resources | **not started** |
+| 8 | `set_setting(id, value)` tool | **not started** |
+| 9 | `jog(axis, distance, feed_rate)` tool | **not started** |
+| 10 | `run_gcode_program` + `device://{id}/jobs/{job_id}` + progress | **not started** |
+| 11 | Reconnect-after-disconnect (planned or unplanned) | **not started** |
+| 12 | A deliberate flow to turn on `$481` native push (survives its own reboot) | **not started** |
+| 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **not started** |
+| 14 | Richer capability manifest: aux ports (incl. the `async` bit), spindle, coolant (proposal §4 uncertainty 2) | **not started** |
+| 15 | Safety/elicitation model for physical actuation (proposal §4 uncertainties 3-4) | **not started** |
+| 16 | Automated tests + CI | **not started** |
+| 17 | Packaging: console-script entry point | **not started** |
+
+Everything marked "done" has been verified against the real bench grblHAL/RP2040
+controller, not just read through - see each section below for how.
+
+## What's done
+
+### The full "suggested starting point" (item 5)
+
+`MHS-PROPOSAL.md` §5 listed nine specific resources/tools as the first slice to prove
+the MCP mapping end to end. All nine are implemented and were exercised against the
+bench hardware via `scripts/smoke_test.py`, which drives the server exactly the way a
+real MCP client does (stdio subprocess, not an in-process shortcut):
+
+- Resources: `info`, `capabilities`, `settings`, `settings/{n}/description`, `state`.
+- Tools: `run_gcode_line`, `move_axis`, `home`, `send_realtime_command`,
+  `emergency_stop`.
+
+Two of these were deliberately scoped thin rather than built out fully, per the
+proposal's own uncertainty #2 (don't guess at a general schema before proving the
+narrow case):
+
+- `capabilities` reports only axis count/names (from which of `$100`..`$107` are
+  present). No aux ports, spindle, or coolant channels yet - see item 14.
+- `home` accepts an `axes` argument and sends `$H<axes>`, but selective-axis homing
+  is a grblHAL extension whose availability isn't guaranteed on every board config;
+  not independently verified since the bench rig homes fine either way.
+
+### `resources/subscribe` on `.../state` (item 6)
+
+Real, working push notifications, sourced from whichever of two paths is actually
+live - grblHAL's own `$481` auto-report if it's already turned on, or this server's
+own polling fallback otherwise (`scripts/subscribe_test.py`, run against the bench
+board both ways: once with `$481` left at 200 from earlier manual testing, once after
+restoring it to 0). Two real findings came out of building this, both worth keeping
+in mind for anything that touches this again:
+
+- **`$481` is genuinely reboot-required.** Writing it has no effect on the running
+  controller, not even across a soft reset (ctrl-X) - only `$REBOOT` (the driver's
+  `hal.reboot()`, a real hardware reboot) picks up the new value, and that drops the
+  USB CDC connection and re-enumerates the device. This is why subscribing doesn't
+  auto-enable native push: doing so would silently reboot the machine (losing homed
+  status) as a side effect of a client just asking to be notified.
+- **The `mcp` 1.x SDK hardcodes `resources.subscribe: false`** in
+  `Server.get_capabilities()`, regardless of whether a `subscribe_resource()` handler
+  is registered. Without patching this (`server.py` does, with a comment explaining
+  why), a spec-following client would never even attempt `resources/subscribe`
+  against an otherwise-working implementation. Worth checking again if this project
+  ever moves off the 1.x pin.
+
+## What's next
+
+Roughly in the order it'd make sense to tackle them - each is independent, so this
+isn't a strict sequence:
+
+### Reconnection resilience (items 11-12)
+
+`GrblLink` has no reconnect logic at all right now: if the board disconnects for any
+reason (unplugged, a driver-triggered reset, or a deliberate `$REBOOT`), the reader
+loop dies and the link is unusable until the whole server process restarts. This
+blocks two things directly:
+
+- A deliberate `enable_native_auto_report(ms)` flow (set `$481`, `$REBOOT`, then
+  reconnect and resume serving) - the natural way to let an operator turn on
+  grblHAL's own push instead of always falling back to polling.
+- General robustness - USB CDC devices do drop, and `MHS-PROPOSAL.md` §3 flagged this
+  as needing "a real reconnect/backoff strategy" from the start.
+
+### Ownership/exclusivity model (item 13)
+
+Still completely unaddressed, as flagged in the proposal's uncertainty #1. Nothing
+today stops two MCP clients (or an MCP client and a human on a terminal) from issuing
+conflicting commands to the same controller at once. Needs a decision (acquire/
+release, first-connected-wins, or an external arbiter) before this is used for
+anything beyond one client at a time on a bench.
+
+### Richer capability manifest (item 14)
+
+Extend `get_capabilities()` beyond axis names: aux digital/analog ports (surfacing the
+`async` capability bit from grblHAL core's own recent work, so a client can see up
+front which output ports can't be used for M62/M63-synced output), spindle presence,
+coolant. Should stay grounded in what `$$`/`$AXS`/port introspection can actually
+report, not a speculative schema (uncertainty #2 again).
+
+### Remaining proposal resources/tools (items 7-10)
+
+- `device://{id}/alarms` / `.../errors` from `$EA`/`$EE` - listed in the proposal,
+  not yet built.
+- `set_setting(id, value)` - listed in the proposal's tool table, not yet built (the
+  read side, `settings`/`settings/{n}/description`, exists; the write side doesn't).
+- `jog(axis, distance, feed_rate)` - grblHAL's dedicated jog mode ($J=, cancellable
+  mid-move) is meaningfully different from `move_axis` and worth its own tool.
+- `run_gcode_program` + `device://{id}/jobs/{job_id}` + `progressToken` - the
+  long-running-job design from the proposal's §2. Bigger than the others; probably
+  its own step.
+
+### Safety/elicitation (item 15)
+
+Whether and how to add a soft-limit-style confirmation step (elicitation vs. a
+two-step propose-then-confirm tool pattern) is still open per uncertainty #4 - no
+client-support survey has been done.
+
+### Tests and CI (item 16)
+
+Everything verified so far has been manual, ad hoc hardware scripts
+(`scripts/smoke_test.py`, `scripts/subscribe_test.py`) - useful, and they're kept in
+the repo for reruns, but there's no automated suite and no CI. `parsing.py` in
+particular is pure and cheap to unit-test without hardware at all; that's the obvious
+first piece. A mocked-serial-port test of `grbl_link.py`'s multiplexing logic (line
+replies vs. realtime vs. status reports arriving interleaved) would catch regressions
+there without needing the bench board for every change.
+
+### Packaging (item 17)
+
+`main()` exists in `server.py` but there's no `[project.scripts]` entry in
+`pyproject.toml`, so it's only runnable via `python -m mhs2core.server`. Minor, but
+worth doing before this goes anywhere near a real install.
