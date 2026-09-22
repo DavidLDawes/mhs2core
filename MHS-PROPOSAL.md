@@ -1,19 +1,25 @@
 # MHS: an MCP-shaped server for real hardware
 
-Proposal. Working name only. Grounded in what this session actually built and verified
-against a real grblHAL/RP2040 controller — not a clean-slate design.
+Proposal. Working name only. Grounded in what was actually built and verified against a
+real grblHAL/RP2040 controller — not a clean-slate design. This synthesizes an earlier pass
+at this same document with a follow-up revision done after two more rounds of work on
+grblHAL core (a settings-notification bug fix, and a new per-port I/O capability flag) that
+turned out to matter directly to the design below.
 
 **Scope of the ask**: a discovery mechanism for what a device can report (settings, live
 values) and what it can be told to do (per-axis moves, per-line and per-file G-code, robot
 arm moves, setpoints like temperature); an MCP mapping for that; a build proposal using the
 core module (grblHAL core) and customer hardware; a review of "MCP server on a PC, USB to
-the controller" as the split; and the open questions.
+the controller" as the split; and the open questions. The PC-side component is Python,
+reusing the asyncio-based official MCP Python SDK plus `pyserial` for the USB link — chosen
+specifically to reuse the hardware-validated serial protocol already implemented in
+`test/serial_bridge.py`, rather than reimplementing and re-verifying it in a new language.
 
-I don't have a specific existing "Anthropic MHS" spec to conform to — I'm treating your
-description as the spec and designing against it, drawing on MCP as I know it (Resources,
-Tools, Prompts, subscriptions, progress notifications, elicitation) and on the concrete
-protocol this session has been driving all along (grblHAL's `$I`/`$$`/`?`/`$EA`/`$EAG` and
-the line-based ok/error send protocol in `test/serial_bridge.py`).
+There's no specific existing "Anthropic MHS" spec to conform to — this treats the
+description above as the spec, drawing on MCP as documented (Resources, Tools, Prompts,
+subscriptions, progress notifications, elicitation) and on the concrete protocol proven out
+against real hardware throughout this engagement: grblHAL's `$I`/`$$`/`?`/`$EA`/`$EAG`
+reports and the line-based ok/error send protocol in `test/serial_bridge.py`.
 
 ---
 
@@ -38,6 +44,13 @@ This is not a new idea for this codebase — it's what grblHAL's own `$I` (build
 level. The manifest resource is mostly a JSON re-expression of information the firmware
 already computes and reports today.
 
+A concrete, now-real example of exactly this kind of metadata: grblHAL core recently gained
+a per-aux-port `async` capability bit, marking an output as too slow (I²C/Modbus-backed) to
+safely bind to motion-synchronized output (M62/M63/M67 execute from the stepper ISR when
+their move starts). That's channel-class metadata a capability manifest should surface
+directly — "this digital-output channel cannot be used as a synced output" — rather than
+something an MHS client has to discover by trial and error or a rejected command.
+
 ## 2. Proposed MCP mapping
 
 ### Resources — the read side ("settings and real time values")
@@ -45,21 +58,26 @@ already computes and reports today.
 | Resource | Content | Grounds it in |
 |---|---|---|
 | `device://{id}/info` | Identity: firmware/driver version, build options, axis count and names, units | `$I` |
-| `device://{id}/capabilities` | The structured manifest from §1 | `hal.driver_cap`, `$AXS` |
+| `device://{id}/capabilities` | The structured manifest from §1 | `hal.driver_cap`, `$AXS`, per-port capability bits |
 | `device://{id}/settings` | Full settings table, read-only view | `$$` |
 | `device://{id}/settings/{n}/description` | Human-readable description of one setting | `$SED=<n>` |
 | `device://{id}/state` | Live status: machine state, position (machine + work), overrides, active alarm | `?` |
 | `device://{id}/alarms` | Alarm code catalog for this firmware build | `$EA` / `$EAG` |
 | `device://{id}/errors` | Error code catalog | `$EE` / `$EEG` |
-| `device://{id}/jobs/{job_id}` | Status/progress of a submitted program run | new, see §2 Tools |
+| `device://{id}/jobs/{job_id}` | Status/progress of a submitted program run | new, see Tools below |
 
 `device://{id}/state` and `device://{id}/jobs/{job_id}` are the two that change on their
 own and should be **subscribed**, not polled — `resources/subscribe` +
-`notifications/resources/updated`. The server drives these pushes from grblHAL's own
-auto-report mechanism (`settings.report_interval`, `grbllib.c`'s `auto_realtime_report()`),
-which already exists specifically to stream `?`-equivalent reports at a fixed interval
-without the host having to poll. The MHS server should turn that on once and relay the
-stream, not re-invent polling on the PC side.
+`notifications/resources/updated`. The server should drive these pushes from grblHAL's own
+auto-report mechanism (`settings.report_interval`), which already exists specifically to
+stream `?`-equivalent reports at a fixed interval without the host having to poll. The MHS
+server should turn that on once and relay the stream, not re-invent polling on the PC side.
+
+That mechanism is more trustworthy now than when this proposal was first drafted: a real
+core bug meant a hook installed after boot — the same registration pattern any MHS-side
+settings-change listener would use — was silently never notified of a runtime `$nnn=value`
+write. This was found, fixed, and confirmed on hardware with a breakpoint. An MHS server
+reacting to settings changes now sees them reliably, where it previously might not have.
 
 ### Tools — the write side (actions with side effects)
 
@@ -68,7 +86,7 @@ stream, not re-invent polling on the PC side.
 | `move_axis(axis, target, mode: absolute\|relative, feed_rate?)` | Finest-grained motion, one call per axis or a coordinated set | motion mapped to a `G0`/`G1` line |
 | `jog(axis, distance, feed_rate)` | Bounded, cancellable manual move | grblHAL's dedicated jog mode |
 | `home(axes?)` | Run the homing cycle | `$H` |
-| `run_gcode_line(line)` | Exactly one block, synchronous ok/error | the send-and-wait protocol this session's `serial_bridge.py` already implements |
+| `run_gcode_line(line)` | Exactly one block, synchronous ok/error | the send-and-wait protocol `serial_bridge.py` already implements |
 | `run_gcode_program(program \| resource_ref)` | A whole file — see below, this does **not** block for the job's duration | — |
 | `set_setting(id, value)` | Write one `$`-setting | `$n=value` |
 | `send_realtime_command(cmd: feed_hold\|cycle_start\|reset\|jog_cancel\|...)` | The out-of-band byte channel | `CMD_*` in `grbl.h`, `0x80`–`0xBF` |
@@ -81,13 +99,13 @@ Two things worth calling out explicitly:
 **`emergency_stop()` is deliberately not just `send_realtime_command(cmd=reset)`.** For a
 tool an operator or an agent needs to find and call correctly under pressure, it should be
 its own single, parameterless, always-listed, impossible-to-misuse entry — not one value
-among several in a generic enum. I'd also want the MHS server's own process to expose a
-non-MCP path to the same action (a local HTTP endpoint, a hotkey, a physical button wired to
-the host) so stopping the machine never depends on an LLM correctly choosing a tool call.
+among several in a generic enum. The MHS server's own process should also expose a non-MCP
+path to the same action (a local HTTP endpoint, a hotkey, a physical button wired to the
+host) so stopping the machine never depends on an LLM correctly choosing a tool call.
 
 **`run_gcode_program` cannot be a normal synchronous tool call.** A real job can run for
 hours; MCP tool calls are a request/response over JSON-RPC and aren't meant to sit open that
-long. Two mechanisms fit, and I'd use both rather than pick one:
+long. Two mechanisms fit, used together rather than choosing one:
 
 - MCP's `progressToken`/`notifications/progress` for live progress while the client is
   connected, exactly as designed for a long-running tool call.
@@ -107,18 +125,17 @@ would exceed a soft limit — confirm?", but see the open question on maturity, 
 
 ## 3. Architecture: MHS on the PC, USB to the controller
 
-Reviewed as asked. I think it's the right split, and not simply because it's the path of
-least resistance — three separate reasons converge on it:
+Reviewed as asked. This is the right split, and not simply because it's the path of least
+resistance — three separate reasons converge on it:
 
-**It keeps every hard-real-time thing exactly where this whole session has argued it must
-live.** The stepper ISR, the interrupt-nesting contract fixed in PLAN.md §4.1, the
-use-after-free found and fixed this session in the M62–M65 output-command path — none of
-that should be within a mile of a JSON-RPC server, a subscription/notification fan-out
-mechanism, or garbage-collected host runtime. MHS talks to the controller only through the
-existing ASCII line protocol (`ok`/`error:n`, realtime bytes, `?`/`$$`/`$I` reports) — the
-same boundary `serial_bridge.py` already crosses successfully all session. The firmware
-stays exactly as dumb and deterministic as it needs to be; MHS is purely a host-side
-adapter.
+**It keeps every hard-real-time thing exactly where it must live.** The stepper ISR, the
+interrupt-nesting contract, the use-after-free found and fixed in the M62–M65
+output-command path — none of that should be within a mile of a JSON-RPC server, a
+subscription/notification fan-out mechanism, or a garbage-collected host runtime. MHS
+should talk to the controller only through the existing ASCII line protocol (`ok`/`error:n`,
+realtime bytes, `?`/`$$`/`$I` reports) — the same boundary `serial_bridge.py` already
+crosses successfully. The firmware stays exactly as dumb and deterministic as it needs to
+be; MHS is purely a host-side adapter.
 
 **The PC has what an MCP server actually needs and the MCU doesn't**: a real filesystem for
 a program library, a real network stack if remote access is ever wanted, and enough
@@ -126,12 +143,11 @@ RAM/CPU for JSON-RPC parsing, subscription bookkeeping, and job-queue state — 
 would fit in a Pico's budget alongside grblHAL itself, and none of which should compete with
 it for cycles even if it did fit.
 
-**It reuses infrastructure this session already proved out**, rather than inventing a new
-transport: USB CDC serial, the send/wait-for-reply protocol, the auto-report mechanism for
-live state.
+**It reuses infrastructure already proven out**, rather than inventing a new transport: USB
+CDC serial, the send/wait-for-reply protocol, the auto-report mechanism for live state, and
+now the Python serial layer itself (§0).
 
-Where the split needs more design than "put it on the PC," in order of how much I think each
-one matters:
+Where the split needs more design than "put it on the PC," in order of how much it matters:
 
 - **Ownership.** MCP doesn't solve "who's allowed to move the machine right now." A physical
   controller is fundamentally single-owner at any instant — two clients cannot stream two
@@ -144,25 +160,25 @@ one matters:
 - **Reachability.** As long as MHS only speaks stdio to one local client, this is moot. The
   moment it also serves remote clients over SSE/HTTP, that's a service exposed on the
   network that can move physical machinery — it needs real authorization, not just a bearer
-  token, and I would not expose it to anything beyond a trusted LAN without a lot more
+  token, and should not be exposed to anything beyond a trusted LAN without a lot more
   thought than fits in this proposal.
 - **Notification cadence.** Auto-reports can arrive every few tens of milliseconds. Whether
   that rate is fine to push straight through `notifications/resources/updated`, or needs
   coalescing/rate-limiting in MHS before it reaches the client, isn't settled by anything
-  I've verified.
+  verified so far.
 
-## 4. Uncertainties — the parts I'm not confident enough to just assert
+## 4. Uncertainties — the parts not confident enough to just assert
 
 1. **Ownership/exclusivity model.** Genuinely unsolved above; needs a decision, not a
    default.
 2. **How generic to build the capability manifest on day one.** A version scoped tightly to
-   grblHAL-class motion controllers — the hardware this session actually has and has tested
-   against — is much lower risk than a from-day-one schema meant to also cover robot arms and
-   thermal controllers. The ask wants the general shape thought through now, which is a real
+   grblHAL-class motion controllers — the hardware actually on hand and tested against — is
+   much lower risk than a from-day-one schema meant to also cover robot arms and thermal
+   controllers. The ask wants the general shape thought through now, which is a real
    trade-off against shipping something verified rather than speculative.
 3. **Safety/authorization model for physical actuation** — how much confirmation is required
    for which class of action, and whether MHS enforces it itself (defense in depth) or
-   leaves it entirely to the calling agent. I don't think this should be decided by default.
+   leaves it entirely to the calling agent. This shouldn't be decided by default.
 4. **Whether MCP elicitation is mature and consistently supported enough across clients to
    rely on for safety confirmations**, versus a more conservative two-step
    propose-then-confirm tool pattern that works regardless of client support.
@@ -175,10 +191,11 @@ one matters:
 
 ## 5. Suggested starting point
 
-Given #2 and #6 above, I'd scope a first version to exactly the hardware this session has
-already verified — the grblHAL/RP2040 controller on the bench — implementing `info`,
-`capabilities`, `settings`, `state` (subscribed), `run_gcode_line`, `move_axis`, `home`,
-`send_realtime_command`, and `emergency_stop`. That's enough to prove the MCP mapping end to
-end against real hardware using the same USB link and protocol already in daily use here,
-before spending design effort generalizing to device classes that don't exist on the bench
-yet.
+Given #2 and #6 above, scope a first version to exactly the hardware already verified end
+to end — the grblHAL/RP2040 controller on the bench — implementing `info`, `capabilities`,
+`settings`, `state` (subscribed), `run_gcode_line`, `move_axis`, `home`,
+`send_realtime_command`, and `emergency_stop`. Build it in Python (§0) against the official
+MCP Python SDK and `pyserial`, reusing `serial_bridge.py`'s protocol handling directly rather
+than reimplementing it. That's enough to prove the MCP mapping end to end against real
+hardware using the same USB link and protocol already in daily use, before spending design
+effort generalizing to device classes that don't exist on the bench yet.
