@@ -51,9 +51,18 @@ from dataclasses import dataclass, field
 from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
-from .grbl_link import GrblLink, GrblLinkError, GrblStatus, REALTIME_BYTES
+from .grbl_link import GrblCommandError, GrblLink, GrblLinkError, GrblStatus, REALTIME_BYTES
 from .ownership import ControlRegistry
-from .parsing import parse_bracket_lines, parse_setting_description, parse_settings_dump
+from .parsing import (
+    parse_alarm_catalog,
+    parse_aux_ports,
+    parse_bracket_lines,
+    parse_coolant_capabilities,
+    parse_error_catalog,
+    parse_setting_description,
+    parse_settings_dump,
+    parse_spindles,
+)
 
 logger = logging.getLogger("mhs2core")
 
@@ -61,6 +70,7 @@ DEVICE_ID = os.environ.get("MHS_DEVICE_ID", "pico1")
 STATE_URI = f"device://{DEVICE_ID}/state"
 STATE_POLL_MS = int(os.environ.get("MHS_STATE_POLL_MS", "250"))
 CLAIM_TIMEOUT_S = float(os.environ.get("MHS_CLAIM_TIMEOUT_S", "300"))
+CONFIRM_LINE_THRESHOLD = int(os.environ.get("MHS_CONFIRM_LINE_THRESHOLD", "20"))
 
 # Who may currently call the motion/reboot-commanding tools - see ownership.py.
 _control = ControlRegistry(timeout_s=CLAIM_TIMEOUT_S)
@@ -82,6 +92,22 @@ _poll_task: asyncio.Task | None = None
 class AppContext:
     link: GrblLink
     hw_auto_report_active: bool = field(default=False)
+
+
+@dataclass
+class Job:
+    """A run_gcode_program() run - device://{id}/jobs/{job_id}'s backing state."""
+
+    id: str
+    lines: list[str]
+    state: str = "running"  # running | completed | failed | cancelled
+    lines_sent: int = 0
+    error: str | None = None
+
+
+# All jobs ever started, by id. Never pruned in this slice - fine for a bench
+# session, not for a long-lived deployment; see PLAN.md.
+_jobs: dict[str, Job] = {}
 
 
 @asynccontextmanager
@@ -194,6 +220,42 @@ def _maybe_stop_polling() -> None:
         _poll_task = None
 
 
+async def _run_job(job: Job, link: GrblLink, session, progress_token, request_id) -> None:
+    """Stream a job's lines one at a time, in the background - run_gcode_program()
+    starts this as a task and returns immediately rather than awaiting it (a real
+    program can run for hours; an MCP tool call isn't meant to sit open that long).
+
+    `session`/`progress_token`/`request_id` are captured from the *original* tool
+    call's Context before it returns - Context.report_progress() reads exactly
+    these three off the live request context, so calling session.send_progress_
+    notification() with them directly from here, after that request has already
+    completed, reaches the same client the same way. If the client's gone
+    (disconnected, or never asked for progress - progress_token is None then), that
+    only stops notifications; the job itself keeps streaming.
+    """
+    for line in job.lines:
+        if job.state == "cancelled":
+            return
+        try:
+            await link.send_command(line)
+        except (GrblCommandError, GrblLinkError) as e:
+            job.state = "failed"
+            job.error = str(e)
+            return
+        job.lines_sent += 1
+        if progress_token is not None:
+            try:
+                await session.send_progress_notification(
+                    progress_token=progress_token,
+                    progress=job.lines_sent,
+                    total=len(job.lines),
+                    related_request_id=request_id,
+                )
+            except Exception:
+                progress_token = None  # client's gone; stop trying, keep streaming
+    job.state = "completed"
+
+
 @mcp._mcp_server.subscribe_resource()
 async def _on_subscribe(uri: AnyUrl) -> None:
     uri_str = str(uri)
@@ -234,19 +296,40 @@ async def get_info(device_id: str, ctx: Context) -> dict:
 
 @mcp.resource("device://{device_id}/capabilities")
 async def get_capabilities(device_id: str, ctx: Context) -> dict:
-    """Minimal v0 capability manifest: axis count/names, inferred from `$$`.
+    """Capability manifest: axes, aux digital ports, spindles, coolant.
 
-    Deliberately thin - MHS-PROPOSAL.md §4 (uncertainty 2) explicitly chose scoping
-    this tightly to the hardware on hand over guessing at a general schema up front.
-    Axis count comes from how many of $100..$107 (per-axis steps-per-mm) are present,
-    which is the same convention core/CLAUDE.md documents for N_AXIS.
+    Still deliberately grounded in exactly what the ASCII protocol exposes, per
+    MHS-PROPOSAL.md §4 (uncertainty 2), rather than a speculative general schema -
+    everything here comes from `$$`, `$PINS`, `$SPINDLESH`, and `$I`'s `OPT` tag.
+
+    One real gap, discovered while building this: core's per-aux-port `async`
+    capability bit (crossbar.h's `pin_cap_t.async`, added to mark a port unsafe for
+    motion-synced M62/M63/M67 output) is NOT exposed over the wire - `$PINS` reports
+    a port's function and label, not its capability bits. A client can't currently
+    tell an async-flagged port apart from an ordinary one except by trying to bind
+    M62 to it and getting rejected. Surfacing it here would need a core change (a
+    new bracket tag, or extending `[PIN:...]`'s format) - out of scope for this
+    Python-only project; noted here so it isn't silently forgotten.
+
+    Axis count comes from how many of `$100`..`$107` (per-axis steps-per-mm) are
+    present, the same convention core/CLAUDE.md documents for N_AXIS. Aux analog
+    ports aren't enumerated yet - `$PINS` reports them the same way as digital, but
+    this hasn't been extended to parse that case.
     """
     _check_device(device_id)
-    settings = parse_settings_dump(await _link(ctx).send_command("$$"))
+    link = _link(ctx)
+    settings = parse_settings_dump(await link.send_command("$$"))
     axes = [AXIS_LETTERS[i] for i in range(len(AXIS_LETTERS)) if (100 + i) in settings]
+    aux_ports = parse_aux_ports(await link.send_command("$PINS"))
+    spindles = parse_spindles(await link.send_command("$SPINDLESH"))
+    info_tags = parse_bracket_lines(await link.send_command("$I"))
     return {
         "device_id": device_id,
         "axes": [{"name": letter, "class": "linear_axis"} for letter in axes],
+        "aux_digital_in": aux_ports["in"],
+        "aux_digital_out": aux_ports["out"],
+        "spindles": spindles,
+        "coolant": parse_coolant_capabilities(info_tags),
     }
 
 
@@ -267,6 +350,23 @@ async def get_setting_description(device_id: str, n: int, ctx: Context) -> str:
     if descr is None:
         raise ValueError(f"no description returned for setting {n}")
     return descr
+
+
+@mcp.resource("device://{device_id}/alarms")
+async def get_alarms(device_id: str, ctx: Context) -> dict:
+    """Alarm code catalog this firmware build supports, from `$EA` - `{code: description}`."""
+    _check_device(device_id)
+    catalog = parse_alarm_catalog(await _link(ctx).send_command("$EA"))
+    return {str(code): description for code, description in sorted(catalog.items())}
+
+
+@mcp.resource("device://{device_id}/errors")
+async def get_errors(device_id: str, ctx: Context) -> dict:
+    """Error/status code catalog this firmware build supports, from `$EE` -
+    `{code: description}`. Code 0 ("ok") has an empty description on the wire."""
+    _check_device(device_id)
+    catalog = parse_error_catalog(await _link(ctx).send_command("$EE"))
+    return {str(code): description for code, description in sorted(catalog.items())}
 
 
 @mcp.resource("device://{device_id}/state")
@@ -292,6 +392,24 @@ async def get_state(device_id: str, ctx: Context) -> dict:
         "state": status.state,
         "machine_position": status.machine_position,
         "fields": status.fields,
+    }
+
+
+@mcp.resource("device://{device_id}/jobs/{job_id}")
+async def get_job(device_id: str, job_id: str, ctx: Context) -> dict:
+    """Status of a run_gcode_program() run: state, progress, and the error if it
+    failed. Does not itself change as the job runs - re-read it, or use
+    run_gcode_program's progressToken for push updates while connected."""
+    _check_device(device_id)
+    job = _jobs.get(job_id)
+    if job is None:
+        raise ValueError(f"no such job {job_id!r}")
+    return {
+        "job_id": job.id,
+        "state": job.state,
+        "lines_total": len(job.lines),
+        "lines_sent": job.lines_sent,
+        "error": job.error,
     }
 
 
@@ -327,6 +445,84 @@ async def run_gcode_line(line: str, ctx: Context) -> str:
     _control.require(ctx.request_context.session)
     await _link(ctx).send_command(line)
     return "ok"
+
+
+@mcp.tool()
+async def set_setting(setting_id: int, value: str, ctx: Context) -> str:
+    """Write one `$`-setting: `$<setting_id>=<value>`.
+
+    Equivalent to run_gcode_line(f"${setting_id}={value}") - a structured alternative
+    for a caller that already has a setting id and value rather than a line to build.
+    See device://{id}/settings for current values and .../settings/{n}/description
+    for what a given setting means before writing it.
+    """
+    _control.require(ctx.request_context.session)
+    await _link(ctx).send_command(f"${setting_id}={value}")
+    return "ok"
+
+
+@mcp.tool()
+async def run_gcode_program(program: str, ctx: Context, confirm: bool = False) -> dict:
+    """Stream a whole G-code program, one line at a time. Returns immediately with a
+    job handle - does NOT wait for the program to finish (it can run for hours).
+
+    Track progress with device://{id}/jobs/{job_id} (poll it), or pass a
+    `progressToken` on this call for live `notifications/progress` pushes while
+    connected - either way reports lines sent out of the total. A rejected line
+    (error:N) stops the job (state "failed", the error recorded); cancel_job() stops
+    it deliberately without waiting for a line to fail.
+
+    Programs over MHS_CONFIRM_LINE_THRESHOLD lines (default 20) need confirming
+    first: call once without `confirm` to get a preview (line count, first/last few
+    lines) - nothing runs yet - then call again with `confirm=True` to actually
+    start it. This is deliberately a two-step tool pattern rather than MCP
+    elicitation: elicitation isn't consistently supported across MCP clients yet
+    (MHS-PROPOSAL.md §4 uncertainty 4), and a plain confirm flag works the same way
+    regardless of what's calling this. MHS-PROPOSAL.md §4 uncertainty 3 asked whether
+    MHS should enforce confirmation itself (defense in depth) or leave it to the
+    calling agent - this is that decision, made concretely: MHS enforces it.
+    """
+    _control.require(ctx.request_context.session)
+    lines = [line for line in program.splitlines() if line.strip()]
+    if not lines:
+        raise ValueError("program has no non-blank lines")
+    if len(lines) > CONFIRM_LINE_THRESHOLD and not confirm:
+        return {
+            "status": "confirmation_required",
+            "lines": len(lines),
+            "preview_head": lines[:3],
+            "preview_tail": lines[-3:] if len(lines) > 6 else [],
+            "message": (
+                f"{len(lines)} lines, over the {CONFIRM_LINE_THRESHOLD}-line confirmation "
+                "threshold. Call run_gcode_program again with confirm=True to run it - "
+                "nothing has been sent to the controller yet."
+            ),
+        }
+    job = Job(id=secrets.token_hex(8), lines=lines)
+    _jobs[job.id] = job
+    request_context = ctx.request_context
+    progress_token = request_context.meta.progressToken if request_context.meta else None
+    asyncio.create_task(
+        _run_job(job, _link(ctx), request_context.session, progress_token, ctx.request_id)
+    )
+    return {"job_id": job.id, "lines": len(lines), "status": "started"}
+
+
+@mcp.tool()
+async def cancel_job(job_id: str, ctx: Context) -> str:
+    """Stop streaming a running run_gcode_program() job - returns its state.
+
+    Not gated by acquire_control(): stopping a job should never be harder than
+    starting one, same reasoning as emergency_stop(). Only stops *sending further
+    lines*; does not stop motion already under way - pair with
+    send_realtime_command(cmd="feed_hold") or emergency_stop() for that.
+    """
+    job = _jobs.get(job_id)
+    if job is None:
+        raise ValueError(f"no such job {job_id!r}")
+    if job.state == "running":
+        job.state = "cancelled"
+    return job.state
 
 
 @mcp.tool()
@@ -369,6 +565,32 @@ async def home(ctx: Context, axes: str | None = None) -> str:
     _control.require(ctx.request_context.session)
     line = "$H" if axes is None else f"$H{axes.upper()}"
     await _link(ctx).send_command(line)
+    return "ok"
+
+
+@mcp.tool()
+async def jog(axis: str, distance: float, feed_rate: float, ctx: Context) -> str:
+    """Jog one axis by `distance` (relative, signed) at `feed_rate`.
+
+    Uses grblHAL's dedicated jog mode (`$J=`), not a plain G1 move via move_axis:
+    interruptible mid-move with send_realtime_command(cmd="jog_cancel") without
+    needing a feed hold + reset, and grblHAL treats it as manual motion rather than
+    program motion (relevant to some state/override handling that move_axis's G1
+    doesn't get).
+
+    Returning "ok" means the jog was *accepted*, not that it has physically
+    finished - the machine reports state "Jog" until the move completes. Confirmed
+    on hardware: a regular G-code line or `$`-setting write sent immediately after
+    this returns can be rejected (error:9, Status_SystemGClock - "G-code locked out
+    during alarm or jog state") if it arrives before the state transition back to
+    Idle. Check device://{id}/state (or just wait) before issuing one of those right
+    after a jog if the distance/feed rate might leave the move still in flight.
+    """
+    _control.require(ctx.request_context.session)
+    axis = axis.upper()
+    if axis not in AXIS_LETTERS:
+        raise ValueError(f"unknown axis {axis!r}; expected one of {AXIS_LETTERS}")
+    await _link(ctx).send_command(f"$J=G91 {axis}{distance} F{feed_rate}")
     return "ok"
 
 

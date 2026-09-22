@@ -6,7 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-22 (ownership model, tests + CI, and packaging landed).
+Last updated 2026-09-22 (capabilities, alarms/errors, set_setting, jog,
+run_gcode_program/jobs, and the confirm-required safety model landed).
 
 | # | Item | Status |
 |---|---|---|
@@ -16,16 +17,16 @@ Last updated 2026-09-22 (ownership model, tests + CI, and packaging landed).
 | 4 | `parsing.py`: `$I`/`$$`/`$SED=n` response parsing | **done** |
 | 5 | Proposal's "suggested starting point" — all 9 resources/tools | **done**, verified on hardware |
 | 6 | `resources/subscribe` on `device://{id}/state` | **done**, verified on hardware both ways (native push and polling fallback) |
-| 7 | `device://{id}/alarms`, `device://{id}/errors` resources | **not started** |
-| 8 | `set_setting(id, value)` tool | **not started** |
-| 9 | `jog(axis, distance, feed_rate)` tool | **not started** |
-| 10 | `run_gcode_program` + `device://{id}/jobs/{job_id}` + progress | **not started** |
+| 7 | `device://{id}/alarms`, `device://{id}/errors` resources | **done**, verified on hardware |
+| 8 | `set_setting(id, value)` tool | **done**, verified on hardware |
+| 9 | `jog(axis, distance, feed_rate)` tool | **done**, verified on hardware |
+| 10 | `run_gcode_program` + `device://{id}/jobs/{job_id}` + progress | **done**, verified on hardware |
 | 11 | Reconnect-after-disconnect (planned or unplanned) | **done**, verified on hardware |
 | 12 | A deliberate flow to turn on `$481` native push (survives its own reboot) | **done**, verified on hardware |
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
-| 14 | Richer capability manifest: aux ports (incl. the `async` bit), spindle, coolant (proposal §4 uncertainty 2) | **not started** |
-| 15 | Safety/elicitation model for physical actuation (proposal §4 uncertainties 3-4) | **not started** |
-| 16 | Automated tests + CI | **mostly done** — `ownership.py`, `parsing.py`, `GrblStatus.parse()` unit-tested (26 tests) + GitHub Actions; `grbl_link.py`'s multiplexing logic still untested without hardware |
+| 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
+| 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
+| 16 | Automated tests + CI | **mostly done** — `ownership.py`, `parsing.py`, `GrblStatus.parse()` unit-tested (44 tests) + GitHub Actions; `grbl_link.py`'s multiplexing logic still untested without hardware |
 | 17 | Packaging: console-script entry point | **done** |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
@@ -116,13 +117,15 @@ the sentinel when `_cmd_lock.locked()` - i.e. a command is genuinely in flight.
 option (acquire/release), chosen over first-connected-wins (too weak - nothing stops
 a second client jumping in) or a full external arbiter (more machinery than justified
 before there's more than one client transport to arbitrate between). Gates exactly
-the tools that command motion or a disruptive reboot: `run_gcode_line`, `move_axis`,
-`home`, `enable_native_auto_report`. Deliberately does **not** gate
-`send_realtime_command` or `emergency_stop` - every session can always use those,
-regardless of who holds the claim; a safety control must never depend on having
-claimed the machine first. A claim expires after `MHS_CLAIM_TIMEOUT_S` (default 300s)
-of no gated call from its owner, since MCP's stdio transport gives no clean "session
-closed" signal to release it deterministically otherwise.
+the tools that command motion, write configuration, or a disruptive reboot:
+`run_gcode_line`, `move_axis`, `home`, `jog`, `set_setting`, `run_gcode_program`,
+`enable_native_auto_report`. Deliberately does **not** gate `send_realtime_command`,
+`emergency_stop`, or `cancel_job` - every session can always use those, regardless of
+who holds the claim; a safety control (or a way to stop something already running)
+must never depend on having claimed the machine first. A claim expires after
+`MHS_CLAIM_TIMEOUT_S` (default 300s) of no gated call from its owner, since MCP's
+stdio transport gives no clean "session closed" signal to release it deterministically
+otherwise.
 
 Two verification paths, because stdio transport (one server process per client) makes
 genuine two-session contention untestable against real hardware:
@@ -154,41 +157,96 @@ needs a mocked serial transport, not just pure functions, and hasn't been built 
 `pyproject.toml` now has a `[project.scripts]` entry (`mhs2core = "mhs2core.server:main"`)
 and a `dev` extra (`pip install -e ".[dev]"`) for `pytest`/`pytest-asyncio`.
 
-## What's next
-
-Roughly in the order it'd make sense to tackle them - each is independent, so this
-isn't a strict sequence:
-
 ### Richer capability manifest (item 14)
 
-Extend `get_capabilities()` beyond axis names: aux digital/analog ports (surfacing the
-`async` capability bit from grblHAL core's own recent work, so a client can see up
-front which output ports can't be used for M62/M63-synced output), spindle presence,
-coolant. Should stay grounded in what `$$`/`$AXS`/port introspection can actually
-report, not a speculative schema (uncertainty #2 again).
+`get_capabilities()` now reports aux digital in/out ports, spindles (with decoded
+capability letters and RPM range), and flood/mist coolant support, alongside the
+axis names it already had - all grounded in what `$PINS`, `$SPINDLESH`, and `$I`'s
+`OPT` tag actually put on the wire (`parse_aux_ports`, `parse_spindles`,
+`parse_coolant_capabilities` in `parsing.py`, unit-tested against real captured
+output, then the whole resource verified against the bench board directly).
+
+**A real gap, discovered while building this, not assumed away**: core's per-aux-port
+`async` capability bit (`crossbar.h`'s `pin_cap_t.async`, added earlier to mark a port
+unsafe for motion-synced M62/M63/M67 output) is confirmed **not** exposed over the
+wire - `$PINS`' actual implementation (`report.c`'s `report_pin_info()`) only ever
+writes a pin's function name and description, never its capability bits. A client
+can't currently tell an async-flagged port apart from an ordinary one except by
+trying to bind M62 to it and getting rejected (which core's own gcode.c validation
+does correctly - see the grblHAL core engagement's item 17). Surfacing it here would
+need a core change (a new bracket tag, or extending `[PIN:...]`'s format); out of
+scope for this Python-only project, documented in `get_capabilities()`'s own
+docstring so it isn't silently forgotten.
 
 ### Remaining proposal resources/tools (items 7-10)
 
-- `device://{id}/alarms` / `.../errors` from `$EA`/`$EE` - listed in the proposal,
-  not yet built.
-- `set_setting(id, value)` - listed in the proposal's tool table, not yet built (the
-  read side, `settings`/`settings/{n}/description`, exists; the write side doesn't).
-- `jog(axis, distance, feed_rate)` - grblHAL's dedicated jog mode ($J=, cancellable
-  mid-move) is meaningfully different from `move_axis` and worth its own tool.
-- `run_gcode_program` + `device://{id}/jobs/{job_id}` + `progressToken` - the
-  long-running-job design from the proposal's §2. Bigger than the others; probably
-  its own step.
+- **`device://{id}/alarms` / `.../errors`** (`$EA`/`$EE`) - `parse_alarm_catalog()`/
+  `parse_error_catalog()` share one internal helper for the common
+  `[TAG:id||description]` shape both commands emit. 22 alarm codes, 67 error codes
+  on the bench firmware.
+- **`set_setting(setting_id, value)`** - a structured alternative to
+  `run_gcode_line(f"${id}={value}")`, gated by `acquire_control()` like the other
+  write tools. Verified round-trip against `$0` on hardware - and along the way,
+  confirmed grblHAL normalizes a `Format_Decimal` setting's stored value (`"9"`
+  written comes back as `"9.0"` from `$$`), not a bug, just something a caller
+  comparing values needs to know.
+- **`jog(axis, distance, feed_rate)`** - grblHAL's dedicated jog mode (`$J=`), not a
+  plain G1 move. **A real, non-obvious behavior was found verifying this**: `jog`'s
+  `ok` reply means the move was *accepted*, not that it has *physically finished* -
+  the controller can still report state `"Jog"` briefly afterward. A command sent
+  immediately after (a plain G-code line, or a `$`-setting write) can be rejected
+  with `error:9` (`Status_SystemGClock` - "G-code locked out during alarm or jog
+  state") if it arrives before the state transition back to Idle. `jog()`'s
+  docstring documents this plainly rather than silently working around it -
+  callers that chain a jog with something else should check
+  `device://{id}/state` first.
+- **`run_gcode_program` + `device://{id}/jobs/{job_id}` + progress** - streams a
+  whole program in a background task and returns immediately with a job handle,
+  exactly as the proposal's §2 called for (a real job can run for hours; an MCP tool
+  call isn't meant to sit open that long). `notifications/progress` are sent from
+  that background task using the session/token/request-id captured from the
+  *original* tool call before it returned - `Context.report_progress()` reads
+  exactly those three off the live request context, so sending through
+  `session.send_progress_notification()` directly, after the original request has
+  already completed, reaches the same client the same way. Verified on hardware:
+  a 9-line program completed with 9 matching progress notifications; a longer
+  (41-line, dwell-padded) program's `cancel_job()` stopped it after 2 lines rather
+  than running to completion. `cancel_job()` is deliberately **not** gated by
+  `acquire_control()` - stopping a job should never be harder than starting one,
+  the same reasoning as `emergency_stop()`.
 
-### Safety/elicitation (item 15)
+### Safety confirmation model (item 15)
 
-Whether and how to add a soft-limit-style confirmation step (elicitation vs. a
-two-step propose-then-confirm tool pattern) is still open per uncertainty #4 - no
-client-support survey has been done.
+`run_gcode_program` enforces a two-step propose-then-confirm pattern for anything
+over `MHS_CONFIRM_LINE_THRESHOLD` lines (default 20): called without `confirm=True`,
+it returns a preview (line count, first/last few lines) and touches the controller
+not at all; called again with `confirm=True`, it actually runs. This is uncertainty
+3 and 4 from the proposal's §4, made into a concrete decision rather than left open:
+**MHS enforces the confirmation itself** (defense in depth, uncertainty 3), using
+**a plain tool argument rather than MCP elicitation** (uncertainty 4) - elicitation
+isn't consistently supported across MCP clients, and a `confirm` flag works
+identically regardless of what's calling this server. Verified on hardware with
+`scripts/confirm_test.py`: a 31-line program without `confirm` returns the preview
+and leaves the machine exactly where it was (`machine_position` unchanged); the same
+call with `confirm=True` runs it to completion; a 7-line program (under threshold)
+needs no confirmation at all.
+
+## What's next
+
+The one item left from the original review-driven roadmap:
 
 ### The remaining piece of item 16: `grbl_link.py`'s multiplexing logic
 
 A mocked-serial-port test of the reader loop's demultiplexing (line replies vs.
 realtime vs. status reports vs. a mid-command disconnect, arriving interleaved on one
 stream) would catch regressions there without needing the bench board for every
-change - the kind of test that would have caught the stale-sentinel bug (see items
-11-12 above) without needing real hardware to reproduce it.
+change - the kind of test that would have caught the stale-sentinel bug (see the
+reconnection section above) without needing real hardware to reproduce it.
+
+Beyond that, everything in `MHS-PROPOSAL.md`'s original scope (the suggested
+starting point, subscribe, ownership, capabilities, the remaining tools, and the
+safety model) is built and verified on hardware. What's left is either genuinely new
+scope (multi-device support, a generalized cross-hardware-class schema, SSE/HTTP
+transport - proposal §4 uncertainties 2, 5, 6, none of which have a concrete need
+driving them yet) or small hardening (the `grbl_link.py` test above, pruning
+`_jobs`/`_subscribers` for a long-lived deployment rather than a bench session).

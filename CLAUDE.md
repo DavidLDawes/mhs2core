@@ -43,15 +43,21 @@ Four files, one responsibility each:
   to `MCPServer` and changed other APIs. Re-evaluate this pin deliberately, not
   incidentally, if a dependency update ever wants to pull in 2.x.
 - **Verify against the real bench hardware, not just imports.** This project's own history
-  (see `PLAN.md`) has already caught three things a code read alone would have missed: `$481`
-  turned out to need a real hardware reboot to take effect (not even a soft reset), the
-  `mcp` SDK hardcodes `resources.subscribe: false` regardless of registered handlers, and a
+  (see `PLAN.md`) has already caught real things a code read alone would have missed: `$481`
+  turned out to need a real hardware reboot to take effect (not even a soft reset); the
+  `mcp` SDK hardcodes `resources.subscribe: false` regardless of registered handlers; a
   disconnect sentinel meant for one in-flight command could be silently consumed by the next,
-  unrelated one instead. Add a script under `scripts/` that drives the server the way a real
-  MCP client does (stdio subprocess, `mcp.client.stdio` + `ClientSession`) for anything that
-  touches hardware behavior, and run it before calling a change done. A hardware test that
-  runs two related operations back to back (not just one) is what caught the third bug above -
-  prefer that shape when a change touches state that could leak between calls.
+  unrelated one instead; `jog()`'s `ok` reply means accepted, not physically finished, so a
+  command sent right after can be rejected (`error:9`) until the state settles back to Idle;
+  and `$PINS` genuinely doesn't expose core's per-port `async` capability bit over the wire,
+  discovered by reading `report_pin_info()`'s actual implementation rather than assuming.
+  Add a script under `scripts/` that drives the server the way a real MCP client does (stdio
+  subprocess, `mcp.client.stdio` + `ClientSession`) for anything that touches hardware
+  behavior, and run it before calling a change done. A hardware test that runs two related
+  operations back to back (not just one) is what caught the sentinel bug above - prefer that
+  shape when a change touches state that could leak between calls. When a "$`n`=value" write
+  round-trips through a resource read, compare numerically, not as strings - grblHAL
+  normalizes a `Format_Decimal` setting's stored value (`"9"` comes back as `"9.0"`).
 - **`GrblLink` reconnects on its own.** A supervisor task detects a drop (unplugged, a
   driver-triggered reset, `reboot()`) and retries the same port with backoff
   (`RECONNECT_BACKOFF`) until it reopens; callers don't need to recreate a `GrblLink` after a
@@ -61,19 +67,31 @@ Four files, one responsibility each:
   from `reboot()`, which doesn't go through `send_command()`) leaves the sentinel to be
   wrongly consumed by whatever unrelated command runs next after reconnecting - a real bug,
   found and fixed this way (see `PLAN.md`).
-- Scope honestly. `capabilities`, `home`'s selective-axis support, and the `.../state`
-  subscribe path are all deliberately thinner than the full design in `MHS-PROPOSAL.md` -
-  each says so in its own docstring, with a pointer to what's deferred and why. Match that
-  pattern rather than quietly overclaiming a resource or tool does more than it does.
+- Scope honestly. `home`'s selective-axis support and the `.../state` subscribe path are
+  deliberately thinner than the full design in `MHS-PROPOSAL.md` - each says so in its own
+  docstring, with a pointer to what's deferred and why. `capabilities` documents the one
+  real protocol gap it ran into (the `async` port bit isn't on the wire at all) rather than
+  silently omitting it. Match that pattern rather than quietly overclaiming a resource or
+  tool does more than it does.
+- **`run_gcode_program` enforces confirmation itself, via a plain argument, not MCP
+  elicitation.** Over `MHS_CONFIRM_LINE_THRESHOLD` lines (default 20), a call without
+  `confirm=True` returns a preview and runs nothing; a client needs to call again with
+  `confirm=True` to actually stream the program. This is a deliberate answer to
+  `MHS-PROPOSAL.md` §4's uncertainties 3 and 4 (whether MHS enforces safety confirmation
+  itself, and whether to lean on elicitation) - chosen because it works identically
+  regardless of what MCP client is calling this server, where elicitation support varies.
+  If you add another tool with real physical consequences at scale (a big batch operation,
+  something similarly hard to undo), consider whether it needs the same pattern rather than
+  assuming the calling agent will always ask first.
 - `emergency_stop()` sends grblHAL's reset/abort realtime command - the strongest stop
   available over this serial link, and explicitly *not* a substitute for a physical E-stop
   circuit. Keep that distinction stated plainly in its docstring; don't let it read as more
   of a safety guarantee than it is.
-- **Safety-relevant tools are never gated by `ControlRegistry`.** `send_realtime_command`
-  and `emergency_stop` must stay callable by every session regardless of who holds the
-  ownership claim - see `ownership.py`'s module docstring. If you add a new tool, decide
-  deliberately whether it commands motion/state (gate it, like `move_axis`) or is a safety
-  control (never gate it), rather than defaulting either way.
+- **Safety-relevant tools are never gated by `ControlRegistry`.** `send_realtime_command`,
+  `emergency_stop`, and `cancel_job` must stay callable by every session regardless of who
+  holds the ownership claim - see `ownership.py`'s module docstring. If you add a new tool,
+  decide deliberately whether it commands motion/config (gate it, like `move_axis` or
+  `set_setting`) or stops/reads something (never gate it), rather than defaulting either way.
 - **Two-session contention can't be tested against real hardware.** stdio transport is one
   server process per client, so `scripts/ownership_test.py` can only prove the single-session
   path. The rejection path (a *different* session's gated call while the claim is held) is
@@ -82,7 +100,8 @@ Four files, one responsibility each:
 
 ## Known limitations (see `PLAN.md` for the fuller list)
 
-- **`capabilities` is axis-names-only** - no aux ports, spindle, or coolant channels yet.
+- **`capabilities`'s aux-port entries carry no capability bits**, including the `async`
+  one - not a gap in this project, a gap in what `$PINS` puts on the wire at all (see above).
 - **Cosmetic log noise on disconnect.** `pyserial-asyncio`'s own internal polling logs a
   `SerialException` traceback via asyncio's default exception handler at the moment a port
   drops, on top of (not instead of) `GrblLink` handling the same drop cleanly. Harmless -
@@ -92,6 +111,9 @@ Four files, one responsibility each:
   environment variable; the `_subscribers` registry is written to support multiple sessions
   correctly (a set per URI) but stdio transport only ever has one client per server process
   in practice.
+- **`_jobs` is never pruned.** Every `run_gcode_program()` job stays in memory for the life
+  of the server process. Fine for a bench session; not for a long-lived deployment running
+  many jobs over days.
 
 ## Working effectively here
 

@@ -4,18 +4,27 @@ An MCP server for grblHAL-based hardware — MHS ("MCP-like Hardware Server"), t
 grblHAL controller over USB serial. See `MHS-PROPOSAL.md` for the design this implements
 and `PLAN.md` for what's built, what was learned building it, and what's next.
 
-This first slice covers exactly the "suggested starting point" from that proposal, against
-one grblHAL/RP2040 controller: `info`, `capabilities`, `settings`, a setting's description,
-`state`, `run_gcode_line`, `move_axis`, `home`, `send_realtime_command`, and
-`emergency_stop`, plus `acquire_control`/`release_control` (see below) and
-`enable_native_auto_report`.
+Covers everything in `MHS-PROPOSAL.md`'s design against one grblHAL/RP2040 controller:
 
-Only one MCP session may use the motion/reboot-commanding tools at a time -
-`run_gcode_line`, `move_axis`, `home`, `enable_native_auto_report` - once someone calls
+- **Resources**: `info`, `capabilities` (axes, aux ports, spindles, coolant),
+  `settings`, a setting's description, `alarms`, `errors`, `state` (subscribable, see
+  below), `jobs/{job_id}`.
+- **Tools**: `run_gcode_line`, `set_setting`, `run_gcode_program` (+ `cancel_job`),
+  `move_axis`, `home`, `jog`, `send_realtime_command`, `emergency_stop`,
+  `enable_native_auto_report`, `acquire_control`/`release_control`.
+
+Only one MCP session may use the tools that command motion, write configuration, or a
+disruptive reboot at a time - `run_gcode_line`, `set_setting`, `run_gcode_program`,
+`move_axis`, `home`, `jog`, `enable_native_auto_report` - once someone calls
 `acquire_control()`; other sessions' calls to those are rejected until it's released or
-expires from inactivity (`MHS_CLAIM_TIMEOUT_S`, default 300s). `send_realtime_command` and
-`emergency_stop` are never gated - every session can always use those. See
-`mhs2core/ownership.py`.
+expires from inactivity (`MHS_CLAIM_TIMEOUT_S`, default 300s). `send_realtime_command`,
+`emergency_stop`, and `cancel_job` are never gated - every session can always use those.
+See `mhs2core/ownership.py`.
+
+`run_gcode_program` needs confirming first if it's over `MHS_CONFIRM_LINE_THRESHOLD`
+lines (default 20): called without `confirm=True` it returns a preview and runs nothing;
+called again with `confirm=True` it actually streams the program. A deliberate choice
+over MCP elicitation - see `PLAN.md` item 15.
 
 `device://{id}/state` supports `resources/subscribe` — see `mhs2core/server.py`'s module
 docstring for how pushes are sourced (grblHAL's own `$481` auto-report if already turned on,
@@ -70,8 +79,10 @@ on every push and PR. See "Verifying against real hardware" below for the rest.
 ## Verifying against real hardware
 
 `scripts/smoke_test.py` drives the server the way a real MCP client does — over stdio, as a
-subprocess — and exercises every resource and tool except `home` and `emergency_stop` (run
-those two manually, deliberately, not from an unattended script):
+subprocess — and exercises the original core set (`info`, `capabilities`, `settings`,
+a setting's description, `state`, `run_gcode_line`, `move_axis`, `send_realtime_command`).
+`home` and `emergency_stop` are run manually, deliberately, not from an unattended script;
+the newer tools/resources each have their own dedicated script below:
 
 ```
 .venv\Scripts\python scripts/smoke_test.py COM6
@@ -101,4 +112,19 @@ test - `tests/test_ownership.py`'s unit tests cover that instead, with mocked se
 
 ```
 .venv\Scripts\python scripts/ownership_test.py COM6
+```
+
+`scripts/program_test.py` verifies `alarms`/`errors`, `set_setting`, `jog`, and
+`run_gcode_program` (including `notifications/progress` and `cancel_job`):
+
+```
+.venv\Scripts\python scripts/program_test.py COM6
+```
+
+`scripts/confirm_test.py` verifies `run_gcode_program`'s confirm-required flow
+specifically - an over-threshold program without `confirm` touches nothing, the same
+call with `confirm=True` runs it, and a short program needs no confirmation:
+
+```
+.venv\Scripts\python scripts/confirm_test.py COM6
 ```
