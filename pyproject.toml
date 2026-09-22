@@ -1,0 +1,13 @@
+[project]
+name = "mhs2core"
+version = "0.1.0"
+description = "MHS: an MCP server for grblHAL-based hardware, talking to the controller over USB serial"
+requires-python = ">=3.10"
+dependencies = [
+    "mcp[cli]<2",
+    "pyserial>=3.5",
+    "pyserial-asyncio>=0.6",
+]
+
+[tool.setuptools.packages.find]
+include = ["mhs2core*"]
