@@ -12,6 +12,7 @@ from mhs2core.parsing import (
     parse_coolant_capabilities,
     parse_error_catalog,
     parse_setting_description,
+    parse_newopt_flags,
     parse_settings_dump,
     parse_spindles,
 )
@@ -33,6 +34,21 @@ def test_parse_bracket_lines_real_dollar_i_output():
     assert tags["FIRMWARE"] == "grblHAL"
     assert tags["DRIVER"] == "RP2040@200MHz"
     assert len(tags) == 7
+
+
+def test_parse_newopt_flags_real_pico_output_includes_reboot():
+    tags = parse_bracket_lines(["[NEWOPT:ENUMS,RT+,ES,REBOOT,TC,SED,RTC]"])
+    assert parse_newopt_flags(tags) == {"ENUMS", "RT+", "ES", "REBOOT", "TC", "SED", "RTC"}
+
+
+def test_parse_newopt_flags_real_simulator_output_has_no_reboot():
+    # grblHAL/Simulator's $I (91eda77): its driver sets no hal.reboot, so core omits REBOOT.
+    tags = parse_bracket_lines(["[NEWOPT:ENUMS,RT+,TC,SED]", "[DRIVER:Simulator]"])
+    assert "REBOOT" not in parse_newopt_flags(tags)
+
+
+def test_parse_newopt_flags_missing_tag():
+    assert parse_newopt_flags({}) == set()
 
 
 def test_parse_bracket_lines_ignores_non_bracket_lines():

@@ -79,6 +79,7 @@ from .parsing import (
     parse_bracket_lines,
     parse_coolant_capabilities,
     parse_error_catalog,
+    parse_newopt_flags,
     parse_setting_description,
     parse_settings_dump,
     parse_spindles,
@@ -108,6 +109,13 @@ AXIS_LETTERS = ["X", "Y", "Z", "A", "B", "C", "U", "V"]
 # this module's docstring ("Per-axis limits").
 MAX_RATE_SETTING_BASE = 110
 ACCELERATION_SETTING_BASE = 120
+MAX_TRAVEL_SETTING_BASE = 130
+
+# core/settings.h: Setting_SoftLimitsEnable / Setting_HardLimitsEnable /
+# Setting_HomingEnable. $21 and $22 are bitfields whose bit 0 is the enable bit.
+SETTING_SOFT_LIMITS_ENABLE = 20
+SETTING_HARD_LIMITS_ENABLE = 21
+SETTING_HOMING_ENABLE = 22
 
 _SETTING_WRITE_RE = re.compile(r"^\$(\d+)=(.*)$")
 
@@ -421,22 +429,165 @@ async def get_capabilities(device_id: str, ctx: Context) -> dict:
     present, the same convention core/CLAUDE.md documents for N_AXIS. Aux analog
     ports aren't enumerated yet - `$PINS` reports them the same way as digital, but
     this hasn't been extended to parse that case.
+
+    Also carries what an agent should know about *this* machine before moving it:
+    per-axis controller ceilings (`$110`/`$120`/`$130`) and any `MHS_LIMITS_CONFIG`
+    limits, whether homing/hard/soft limits are on (`$22`/`$21`/`$20`), whether the
+    controller can reboot on request (`REBOOT` in `$I`'s `NEWOPT` - see
+    enable_native_auto_report), and `description`: one plain-language paragraph
+    generated from those same facts, never hand-written - see _describe_machine().
     """
     _check_device(device_id)
     link = _link(ctx)
     settings = parse_settings_dump(await link.send_command("$$"))
-    axes = [AXIS_LETTERS[i] for i in range(len(AXIS_LETTERS)) if (100 + i) in settings]
     aux_ports = parse_aux_ports(await link.send_command("$PINS"))
     spindles = parse_spindles(await link.send_command("$SPINDLESH"))
     info_tags = parse_bracket_lines(await link.send_command("$I"))
-    return {
+    return _build_capabilities(device_id, settings, aux_ports, spindles, info_tags, _limits(ctx))
+
+
+def _setting_float(settings: dict[int, str], n: int) -> float | None:
+    try:
+        return float(settings[n])
+    except (KeyError, ValueError):
+        return None
+
+
+def _setting_bit0(settings: dict[int, str], n: int) -> bool | None:
+    """Bit 0 of an integer setting - the enable bit of `$21` (hard limits) and `$22`
+    (homing), both bitfields in grblHAL (core/settings.c); `$20` is a plain bool,
+    which reads the same way."""
+    value = _setting_float(settings, n)
+    return None if value is None else bool(int(value) & 1)
+
+
+def _build_capabilities(
+    device_id: str,
+    settings: dict[int, str],
+    aux_ports: dict[str, list[dict]],
+    spindles: list[dict],
+    info_tags: dict[str, str],
+    limits: LimitsConfig,
+) -> dict:
+    """get_capabilities()'s result from already-read controller output - pure, so it
+    can be unit-tested against real captured `$$`/`$I` output without a link."""
+    axes = []
+    for i, letter in enumerate(AXIS_LETTERS):
+        if (100 + i) not in settings:
+            continue
+        configured = limits.axes.get(letter)
+        axes.append(
+            {
+                "name": letter,
+                "class": "linear_axis",
+                "max_travel": _setting_float(settings, MAX_TRAVEL_SETTING_BASE + i),
+                "max_rate": _setting_float(settings, MAX_RATE_SETTING_BASE + i),
+                "acceleration": _setting_float(settings, ACCELERATION_SETTING_BASE + i),
+                "mhs_limits": None
+                if configured is None
+                else {
+                    "min": configured.min,
+                    "max": configured.max,
+                    "max_velocity": configured.max_velocity,
+                    "max_acceleration": configured.max_acceleration,
+                },
+            }
+        )
+    caps = {
         "device_id": device_id,
-        "axes": [{"name": letter, "class": "linear_axis"} for letter in axes],
+        "firmware": info_tags.get("VER", "").rstrip(":") or None,
+        "driver": info_tags.get("DRIVER"),
+        "units": {"travel": "mm", "rate": "mm/min", "acceleration": "mm/sec^2"},
+        "axes": axes,
+        "safety": {
+            "homing_enabled": _setting_bit0(settings, SETTING_HOMING_ENABLE),
+            "hard_limits_enabled": _setting_bit0(settings, SETTING_HARD_LIMITS_ENABLE),
+            "soft_limits_enabled": _setting_bit0(settings, SETTING_SOFT_LIMITS_ENABLE),
+            "mhs_limits_configured": bool(limits.axes),
+        },
+        "reboot_supported": "REBOOT" in parse_newopt_flags(info_tags),
         "aux_digital_in": aux_ports["in"],
         "aux_digital_out": aux_ports["out"],
         "spindles": spindles,
         "coolant": parse_coolant_capabilities(info_tags),
     }
+    caps["description"] = _describe_machine(caps)
+    return caps
+
+
+def _format_number(value: float) -> str:
+    return f"{value:g}"
+
+
+def _describe_machine(caps: dict) -> str:
+    """One plain-language paragraph about this specific machine, generated from the
+    same facts get_capabilities() reports - never hand-written prose, which could go
+    stale or overclaim. Says what is *off* as plainly as what is on: whether a
+    coordinate means anything physical, and what (if anything) stops a bad move."""
+    axes = caps["axes"]
+    safety = caps["safety"]
+    names = ", ".join(axis["name"] for axis in axes)
+    driver = f" on {caps['driver']}" if caps.get("driver") else ""
+    firmware = f" {caps['firmware']}" if caps.get("firmware") else ""
+    sentences = [f"{len(axes)}-axis grblHAL{firmware} controller{driver} ({names})."]
+
+    homing = safety["homing_enabled"]
+    if homing is False:
+        sentences.append(
+            "Homing is disabled ($22), so machine positions count from wherever the "
+            "machine was at power-up or reset, not from a physical reference point."
+        )
+    elif homing:
+        sentences.append("Homing is enabled ($22).")
+
+    def on_off(value: bool | None) -> str:
+        return "unknown" if value is None else ("on" if value else "off")
+
+    sentences.append(
+        f"Firmware protection: hard limit switches {on_off(safety['hard_limits_enabled'])} ($21), "
+        f"soft limits {on_off(safety['soft_limits_enabled'])} ($20)."
+    )
+
+    restricted = [axis for axis in axes if axis["mhs_limits"]]
+    if not restricted and not safety["mhs_limits_configured"]:
+        sentences.append(
+            "mhs2core is not enforcing any position or speed limits (MHS_LIMITS_CONFIG is not set)."
+        )
+    elif not restricted:
+        sentences.append(
+            "MHS_LIMITS_CONFIG covers none of these axes, so mhs2core is not enforcing any "
+            "position or speed limits on them."
+        )
+    else:
+        parts = []
+        for axis in restricted:
+            lim = axis["mhs_limits"]
+            parts.append(
+                f"{axis['name']} in [{_format_number(lim['min'])}, {_format_number(lim['max'])}] mm "
+                f"at <= {_format_number(lim['max_velocity'])} mm/min"
+            )
+        sentence = "mhs2core enforces " + "; ".join(parts)
+        free = [axis["name"] for axis in axes if not axis["mhs_limits"]]
+        if free:
+            sentence += f"; {', '.join(free)} {'is' if len(free) == 1 else 'are'} unrestricted by mhs2core"
+        sentences.append(sentence + ".")
+
+    rates = [axis["max_rate"] for axis in axes if axis["max_rate"] is not None]
+    if rates and len(rates) == len(axes):
+        if len(set(rates)) == 1:
+            sentences.append(f"Controller max rate is {_format_number(rates[0])} mm/min per axis ($110+).")
+        else:
+            per_axis = ", ".join(f"{a['name']} {_format_number(a['max_rate'])}" for a in axes)
+            sentences.append(f"Controller max rates ($110+): {per_axis} mm/min.")
+
+    if caps["reboot_supported"]:
+        sentences.append("It can reboot on request, so enable_native_auto_report can apply $481.")
+    else:
+        sentences.append(
+            "It cannot reboot on request (no REBOOT in $I's NEWOPT), so "
+            "enable_native_auto_report can't apply $481 here."
+        )
+    return " ".join(sentences)
 
 
 @mcp.resource("device://{device_id}/settings")
@@ -791,16 +942,24 @@ async def enable_native_auto_report(ms: int, ctx: Context) -> str:
     lost, exactly as after a power cycle. Once applied, .../state subscribers get
     grblHAL's own push directly instead of this server polling `?` on their behalf.
 
-    If the controller refuses `$REBOOT` (a build without `hal.reboot` answers
-    `error:3`, e.g. grblHAL/Simulator), this raises instead of claiming success: `$481`
-    has been written but won't take effect until a real reboot or power cycle, and
-    this server keeps using whichever push path it was using before. An earlier
-    version reported "applied and reconnected" in that case, because it only checked
+    Checks first that the controller can reboot on request (`REBOOT` in `$I`'s
+    `NEWOPT`, which core only lists when the driver sets `hal.reboot`) and refuses
+    without writing anything if not - e.g. grblHAL/Simulator. If `$REBOOT` is refused
+    anyway (`error:N`), this still raises rather than claiming success: `$481` has then
+    been written but won't take effect until a real reboot or power cycle, and this
+    server keeps using whichever push path it was using before. An earlier version
+    reported "applied and reconnected" in that case, because it only checked
     `connected` - which had never gone False - rather than waiting for the drop.
     """
     _control.require(ctx.request_context.session)
     app_ctx = ctx.request_context.lifespan_context
     link = app_ctx.link
+    info_tags = parse_bracket_lines(await link.send_command("$I"))
+    if "REBOOT" not in parse_newopt_flags(info_tags):
+        raise RuntimeError(
+            "this controller can't reboot on request (no REBOOT in $I's NEWOPT), so a "
+            "$481 change couldn't take effect - nothing was written"
+        )
     await link.set_auto_report_interval(ms)
     try:
         await link.reboot()  # returns only once the disconnect has actually been seen

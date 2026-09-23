@@ -6,8 +6,9 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-23 (a second CI tier runs six of the hardware scripts against
-grblHAL/Simulator on every push - item 19 - and three real bugs it surfaced are fixed).
+Last updated 2026-09-23 (`capabilities` now describes the specific machine in plain
+language, and manual bench work goes through the MCP Inspector instead of a new CLI -
+item 20).
 
 | # | Item | Status |
 |---|---|---|
@@ -26,10 +27,11 @@ grblHAL/Simulator on every push - item 19 - and three real bugs it surfaced are 
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
-| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (101 tests) + GitHub Actions |
+| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (115 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
 | 19 | Simulator CI tier: six hardware scripts against grblHAL/Simulator on every push | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
+| 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator; one server-startup fragility found and **not yet fixed** - see below |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -362,10 +364,70 @@ simulator restores default settings byte by byte on first boot, which in real-ti
 (`-t 1`, needed by `program_test`'s cancel check) made the server's startup `$$` fail with
 `error:7` - hence one seeded settings file copied into every instance.
 
+### Plain-language machine description + manual bench work (item 20)
+
+**`device://{id}/capabilities` now describes *this* machine**, not just the API (tool
+docstrings already did that). Per axis it reports the controller ceilings (`$110`/`$120`/
+`$130`) and any `MHS_LIMITS_CONFIG` limits. It also reports whether homing, hard limits
+and soft limits are on (`$22`/`$21`/`$20`; the first two are bitfields whose bit 0 is the
+enable bit - confirmed in core/settings.c/.h), firmware and driver from `$I`, and
+`reboot_supported`. Plus `description`, a paragraph **generated** from exactly those
+facts by `_describe_machine()`. That's deliberately unlike open-mhs's hand-written
+per-class prose, which can go stale or overclaim. It says what is *off* as plainly as what
+is on. The bench Pico's reads: "Homing is disabled ($22), so machine positions count from
+wherever the machine was at power-up or reset, not from a physical reference point.
+Firmware protection: hard limit switches off ($21), soft limits off ($20)." The logic is
+pure (`_build_capabilities()`), unit-tested against the real captured Pico `$$`/`$I`.
+
+**`reboot_supported`** comes from `REBOOT` in `$I`'s `NEWOPT`, which core/report.c only
+lists when the driver sets `hal.reboot`: the Pico has it, grblHAL/Simulator doesn't.
+`enable_native_auto_report` now checks it first and refuses **without writing `$481`**,
+instead of writing it and then finding the reboot refused (the item 19 fix, which stays
+as a backstop).
+
+**It found a real problem on its first run against the Pico**: the description said
+"max rates: X 200, Y 500, Z 500 mm/min", and `$120` for X was 5 against 10 for Y/Z. X's
+`$110`/`$120` were still at `scripts/limits_test.py`'s clamp ceilings from item 18: the
+first hardware run failed to restore them (the `run_gcode_line` clamp bug), and the rerun
+then "restored" the already-clamped values it read as its baseline. They should be 500/10,
+as they were at the start of the item 18 session. Lesson for any script that mutates
+settings: a failed run can leave a bad baseline for the next one.
+
+**Two script bugs came out of verifying this**:
+- `smoke_test.py` **always returned 0**. It printed tool errors but never failed on them,
+  so as a CI gate (item 19) it could not catch anything. It now tracks PASS/FAIL like
+  the other scripts, and also checks the new capabilities fields over real MCP.
+- It also exited while the Pico was still moving, because `move_axis`'s `ok` means
+  *accepted*, not finished (the same lesson as `jog`). Run back to back with another
+  script, the next server's **startup** `$$` was rejected with `error:8` (`$` commands
+  need Idle, core/errors.c) and the server failed to start. It now waits for Idle
+  before exiting. The simulator can't show this: at `-t 0` moves finish instantly.
+
+**Not fixed, open:** that second bug points at a real server fragility. `app_lifespan`
+reads `$481` with `$$` on startup, and if the machine is mid-motion for any reason (for
+example a client restarting the server while the planner buffer drains) the whole server
+fails to start. Small fix: retry that startup read while it gets `error:8`, for a bounded
+time.
+
+**Manual bench work: no CLI.** The MCP Inspector (`npx @modelcontextprotocol/inspector`,
+web UI or `--cli`) goes through the real server with every safeguard in force. A
+hand-rolled CLI would either duplicate it (as an MCP client) or bypass
+`MHS_LIMITS_CONFIG` (talking to `GrblLink` directly). Verified against the Pico with
+Inspector 2.8.0 (listing tools, reading `capabilities`). Its argument order is finicky, and
+`mcp dev` doesn't work with this package (relative imports) - README "Manual bench work"
+has the exact working command.
+
+Also: `.gitattributes` now pins `*.sh` to LF. With `core.autocrlf=true`, a Windows
+checkout had rewritten `scripts/simulator_suite.sh` with CRLF, which broke the Docker
+route the README recommends (bash exits 2 before running anything). CI was unaffected,
+since the repo stores LF.
+
 ## What's next
 
-Everything from the original review-driven roadmap (items 1-18) is now done, and item
-19 put six of the hardware scripts into CI. Nothing currently open is a gap in what was planned;
+Everything from the original review-driven roadmap (items 1-18) is now done, and items
+19-20 added the simulator CI tier and the machine description. One concrete fix is
+queued: **retry the startup `$481` read while the controller answers `error:8`** (item
+20). Otherwise, nothing open is a gap in what was planned;
 what's left is either genuinely new scope this project never committed to, or small
 hardening nobody's hit a concrete need for yet:
 
