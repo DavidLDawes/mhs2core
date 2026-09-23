@@ -25,7 +25,11 @@ Five files, one responsibility each:
   line commands (answered by `ok`/`error:N`), realtime command bytes (no reply of their
   own), and `<...>` status reports (arrive asynchronously, whether requested or pushed
   unprompted by the controller's own auto-report timer). Reconnects on its own if the
-  connection drops (see below). Knows nothing about MCP.
+  connection drops (see below). Knows nothing about MCP. `GrblStatus.parse()` is pure
+  and unit-tested directly (`tests/test_grbl_link.py`); the rest of `GrblLink` - the
+  multiplexing/reconnect logic itself - is unit-tested against a mocked serial
+  transport (`tests/test_grbl_link_transport.py`; only
+  `serial_asyncio.open_serial_connection()` is faked).
 - **`mhs2core/parsing.py`** - pure functions turning grblHAL's handful of response shapes
   (`[TAG:content]` bracket lines, `$n=value` settings dumps) into plain dicts. No I/O.
   Unit-tested (`tests/test_parsing.py`).
@@ -71,7 +75,9 @@ Five files, one responsibility each:
   guard if you touch this: without it, a disconnect that happens with nothing in flight (e.g.
   from `reboot()`, which doesn't go through `send_command()`) leaves the sentinel to be
   wrongly consumed by whatever unrelated command runs next after reconnecting - a real bug,
-  found and fixed this way (see `PLAN.md`).
+  found and fixed this way (see `PLAN.md`), and now a regression test too
+  (`tests/test_grbl_link_transport.py::test_disconnect_with_nothing_in_flight_does_not_leave_a_stale_sentinel`) -
+  no hardware needed to catch it coming back.
 - Scope honestly. `home`'s selective-axis support and the `.../state` subscribe path are
   deliberately thinner than the full design in `MHS-PROPOSAL.md` - each says so in its own
   docstring, with a pointer to what's deferred and why. `capabilities` documents the one
@@ -146,9 +152,12 @@ Five files, one responsibility each:
 - Set up: `python -m venv .venv && .venv\Scripts\pip install -e ".[dev]"` (Windows; adjust
   activation for other shells). Run: `MHS_SERIAL_PORT=COM6 python -m mhs2core.server`.
 - `pytest -v` runs the unit suite (`tests/`) - no hardware needed, and this is what
-  `.github/workflows/test.yml` runs on every push and PR. It does not exercise
-  `grbl_link.py`'s serial multiplexing or anything else that needs a real connection - that
-  gap is still open (`PLAN.md` item 16).
+  `.github/workflows/test.yml` runs on every push and PR. This includes
+  `grbl_link.py`'s own multiplexing/reconnect logic (`tests/test_grbl_link_transport.py`,
+  against a mocked serial transport - only `serial_asyncio.open_serial_connection()` is
+  faked, everything downstream is the real code) - it does NOT need a real connection to
+  test that logic, only `scripts/*.py` below do, for confirming the real firmware's
+  actual behavior rather than this project's own code.
 - `scripts/*.py` need a real board attached and are run manually, not in CI. Say so plainly
   if you can't run them, rather than claiming a hardware-touching change works.
 - Settings numbers (`$n`) and status report field names are grblHAL's own external

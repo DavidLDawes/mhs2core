@@ -91,7 +91,11 @@ and the "per-axis limits" note above.
 ```
 
 Unit tests only - no hardware needed, and this is what `.github/workflows/test.yml` runs
-on every push and PR. See "Verifying against real hardware" below for the rest.
+on every push and PR. This includes `GrblLink`'s own multiplexing/reconnect logic
+(`tests/test_grbl_link_transport.py`), tested against a mocked serial transport rather
+than needing a real port. See "Verifying against real hardware" below for what still
+needs the bench board - confirming the real firmware's behavior, not this project's own
+code.
 
 ## Verifying against real hardware
 

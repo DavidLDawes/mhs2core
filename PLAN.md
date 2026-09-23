@@ -6,8 +6,9 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-22 (per-axis position/velocity/acceleration limits landed,
-unit-tested, and verified on hardware - see item 18).
+Last updated 2026-09-23 (`grbl_link.py`'s multiplexing logic is now unit-tested against a
+mocked serial transport - see item 16 - closing the one item left from the original
+review-driven roadmap).
 
 | # | Item | Status |
 |---|---|---|
@@ -26,7 +27,7 @@ unit-tested, and verified on hardware - see item 18).
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
-| 16 | Automated tests + CI | **mostly done** — `ownership.py`, `parsing.py`, `GrblStatus.parse()` unit-tested (44 tests) + GitHub Actions; `grbl_link.py`'s multiplexing logic still untested without hardware |
+| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (97 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
 
@@ -141,17 +142,45 @@ genuine two-session contention untestable against real hardware:
 
 ### Tests + CI (item 16)
 
-`tests/` now covers everything that's pure enough to test without hardware:
-`ownership.py`'s `ControlRegistry` (mocked sessions - the only way to exercise
-rejection at all, see above), `parsing.py`'s three parsers, and
-`GrblStatus.parse()` - 26 tests, fixtures built from real captured hardware output
-rather than invented examples. `.github/workflows/test.yml` runs them on every push
-and PR. Confirmed passing both locally and in a fresh Ubuntu container matching what
-CI actually runs (not just "should work on Linux too").
+`tests/` covers everything pure enough to test without hardware - `ownership.py`'s
+`ControlRegistry` (mocked sessions - the only way to exercise rejection at all, see
+above), `parsing.py`'s parsers, `limits.py`'s `LimitsConfig`, `server.py`'s setting-line
+clamp helpers, and `GrblStatus.parse()` - plus, now, `grbl_link.py`'s own multiplexing
+and reconnect logic, against a **mocked serial transport** rather than pure functions:
+97 tests total. `.github/workflows/test.yml` runs them on every push and PR. Confirmed
+passing both locally and in a fresh Ubuntu container matching what CI actually runs (not
+just "should work on Linux too").
 
-Still not covered: `grbl_link.py`'s actual multiplexing logic (line replies vs.
-realtime vs. status reports vs. disconnect, arriving interleaved on one stream) - that
-needs a mocked serial transport, not just pure functions, and hasn't been built yet.
+**`tests/test_grbl_link_transport.py`** is the piece that closes this item out. Only
+`serial_asyncio.open_serial_connection()` is mocked (a `FakeTransport` standing in for
+both the `StreamReader`/`StreamWriter` GrblLink gets from it, driven line-by-line with
+`feed()`/`feed_eof()`, plus a `ConnectSequencer` that scripts what a *retry* attempt
+gets - a transport, or an exception) - everything downstream (`connect`/`_open_once`/
+`_reader_loop`/`_handle_line`/`send_command`/`send_realtime`/`request_status`/
+`_supervise`/`_mark_disconnected`/`close`) is the real code. This covers exactly what a
+pure-function test structurally can't: demultiplexing (line replies vs. realtime bytes
+vs. status reports vs. a malformed status-shaped line falling back to plain output vs.
+`ALARM:` lines) arriving interleaved on one fake stream, the `_cmd_lock` actually
+serializing two concurrent `send_command()` calls, a realtime byte going out while a
+line command is still outstanding, and reconnection with backoff through scripted
+failed attempts before a successful one.
+
+**Most notably, the stale-disconnect-sentinel bug is now a regression test** -
+`test_disconnect_with_nothing_in_flight_does_not_leave_a_stale_sentinel` - not just a
+paragraph in this file. It was previously only ever caught (and only re-provable) on
+real hardware; this test reproduces the exact sequence (a disconnect with nothing in
+`send_command()` waiting, then a real command after reconnecting) entirely against the
+fake transport, in well under a second. If `_mark_disconnected()`'s
+`_cmd_lock.locked()` guard ever regresses, this fails in CI on the next PR instead of
+waiting for someone to notice it on the bench again.
+
+One timing lesson worth keeping in mind for any test added here later: `connected`
+alone is not a safe thing to poll for "has it reconnected yet" - it's already `True`
+from the *original* connection the instant `feed_eof()` is called (the reader loop
+hasn't even run yet to notice the drop), so a bare `if link.connected: break` can exit
+before the drop was ever processed at all. The tests that need to observe a real
+reconnect poll `link._writer is <specific transport>` instead, which can't
+false-positive that way.
 
 ### Packaging (item 17)
 
@@ -286,18 +315,17 @@ script's own docstring) - restoring it needs a session that isn't enforcing it.
 
 ## What's next
 
-### The remaining piece of item 16: `grbl_link.py`'s multiplexing logic
+Everything from the original review-driven roadmap (items 1-18) is now done - the last
+piece, `grbl_link.py`'s own multiplexing/reconnect logic under a mocked serial
+transport, is covered above. Nothing currently open is a gap in what was planned;
+what's left is either genuinely new scope this project never committed to, or small
+hardening nobody's hit a concrete need for yet:
 
-A mocked-serial-port test of the reader loop's demultiplexing (line replies vs.
-realtime vs. status reports vs. a mid-command disconnect, arriving interleaved on one
-stream) would catch regressions there without needing the bench board for every
-change - the kind of test that would have caught the stale-sentinel bug (see the
-reconnection section above) without needing real hardware to reproduce it.
-
-Beyond that, everything in `MHS-PROPOSAL.md`'s original scope (the suggested
-starting point, subscribe, ownership, capabilities, the remaining tools, and the
-safety model) is built and verified on hardware. What's left is either genuinely new
-scope (multi-device support, a generalized cross-hardware-class schema, SSE/HTTP
-transport - proposal §4 uncertainties 2, 5, 6, none of which have a concrete need
-driving them yet) or small hardening (the `grbl_link.py` test above, pruning
-`_jobs`/`_subscribers` for a long-lived deployment rather than a bench session).
+- **Genuinely new scope** (`MHS-PROPOSAL.md` §4 uncertainties 2, 5, 6, all still
+  unresolved by design, not by oversight - see its §6): multi-device support, a
+  generalized cross-hardware-class capability-manifest schema, SSE/HTTP transport for
+  remote clients, `jobs/{job_id}` as a true subscribed resource (currently poll +
+  `progressToken` only), and notification-cadence coalescing if auto-report ever needs
+  to run faster than what's been used on the bench so far.
+- **Small hardening**: pruning `_jobs`/`_subscribers` for a long-lived deployment
+  rather than a bench session (see "Known limitations" in `CLAUDE.md`).
