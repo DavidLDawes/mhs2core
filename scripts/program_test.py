@@ -46,7 +46,7 @@ async def wait_idle(session: ClientSession, timeout: float) -> None:
     while time.monotonic() < deadline:
         result = await session.read_resource(AnyUrl("device://pico1/state"))
         state = json.loads(result.contents[0].text)["state"]
-        if state not in ("Run", "Jog", "Home"):
+        if state not in ("Run", "Jog", "Home", "Unresponsive"):
             return
         await asyncio.sleep(0.05)
     raise TimeoutError(f"still not idle after {timeout}s")

@@ -58,7 +58,7 @@ async def get_settings(session: ClientSession) -> dict:
 async def wait_idle(session: ClientSession, timeout: float) -> None:
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if (await get_state(session))["state"] not in ("Run", "Jog", "Home"):
+        if (await get_state(session))["state"] not in ("Run", "Jog", "Home", "Unresponsive"):
             return
         await asyncio.sleep(0.05)
     raise TimeoutError(f"still not idle after {timeout}s")

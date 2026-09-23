@@ -18,9 +18,11 @@
 # motion to take real time, which run at `-t 1`: program_test (its cancel_job check
 # needs a dwell-padded job still running when the cancel arrives) and
 # startup_while_moving_test (needs the controller still in Run when the server starts).
-# startup_while_moving_test is NOT in the default list yet: in real-time mode the
-# Simulator sometimes takes over 3 s to answer `?` (4 of 14 runs), which fails it
-# intermittently - see PLAN.md item 21. Run it by name to try it.
+# startup_while_moving_test was left out of the default list at first: upstream
+# grblHAL/Simulator silently drops ~1.6% of `?` status requests during motion (its
+# "atomic" flag helpers weren't atomic across its two threads), which failed it 4 of
+# 14 runs. Fixed in the DavidLDawes/Simulator fork that CI builds - see PLAN.md item 21.
+# Against an unfixed upstream build, expect it to fail intermittently.
 #
 # Not covered here, still Pico-only: reconnect_test.py and native_autoreport_test.py
 # (the simulator has no hal.reboot - $REBOOT answers error:3 and never drops the
@@ -33,7 +35,7 @@ shift
 SIM="$(cd "$(dirname "$SIM")" && pwd)/$(basename "$SIM")"
 SCRIPTS=("$@")
 if [ ${#SCRIPTS[@]} -eq 0 ]; then
-    SCRIPTS=(smoke_test ownership_test subscribe_test program_test confirm_test limits_test)
+    SCRIPTS=(smoke_test ownership_test subscribe_test program_test confirm_test limits_test startup_while_moving_test)
 fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"

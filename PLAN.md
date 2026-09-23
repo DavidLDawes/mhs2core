@@ -6,8 +6,9 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-23 (the server now starts cleanly while the machine is still moving -
-item 21 - and two follow-ups it surfaced are queued).
+Last updated 2026-09-23 (the server now starts cleanly while the machine is still moving,
+`.../state` tells a slow reply apart from a dropped link, and a simulator bug that lost
+status reports is fixed in the user's fork - item 21).
 
 | # | Item | Status |
 |---|---|---|
@@ -26,12 +27,12 @@ item 21 - and two follow-ups it surfaced are queued).
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
-| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (118 tests) + GitHub Actions |
+| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (121 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
-| 19 | Simulator CI tier: six hardware scripts against grblHAL/Simulator on every push | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
+| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now seven) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
-| 21 | Server starts cleanly while the machine is still moving (startup `$$` retries on `error:8`) | **done**, unit-tested + verified on hardware; two open follow-ups found (see below) |
+| 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -436,33 +437,49 @@ is in `Run`, then moves back.
   setup move didn't happen (right after the pre-fix crash; the reply wasn't captured),
   and the script flagged that as a failed precondition, not a false pass.
 
-**Two new findings, both open.** They came from trying to add that script to the
-simulator CI suite:
-- **`get_state()` reports a status *timeout* as `"Disconnected"`.** It catches every
+**Two more findings came from trying to add that script to the simulator CI suite. Both
+are now fixed.**
+- **`get_state()` reported a status *timeout* as `"Disconnected"`.** It caught every
   `GrblLinkError` from `request_status()` the same way, so "no status report within 3s"
-  on a live link reads exactly like a dropped connection. That's misleading, against
-  this project's own "scope honestly" rule. It should report the two differently, for
-  example by raising on a timeout, or a distinct state.
-- **In real-time mode (`-t 1`), grblHAL/Simulator sometimes takes over 3 s to answer
-  `?`.** That was 4 of 14 runs of `startup_while_moving_test`, in Docker Desktop on this
-  PC, with no crash and no real disconnect. Too flaky to gate CI on, so the script
-  isn't in `simulator_suite.sh`'s default list yet. The cause isn't known yet: it could be
-  the simulator's one-byte-per-poll socket read under load, or CPU starvation in the
-  container. It may also explain the one unexplained `subscribe_test` failure seen during
-  item 20. Any fix on the simulator side goes in the user's fork,
-  `DavidLDawes/Simulator`.
+  on a live link read exactly like a dropped connection, against this project's own
+  "scope honestly" rule. It now reports `"Unresponsive"` (with an `error` field) when the
+  link is up but no report came back, and keeps `"Disconnected"` for a link that's
+  actually down, including one that drops mid-request. The logic moved into
+  `_read_state()`, covered by three mocked-transport tests. Every script's
+  wait-for-Idle loop now keeps waiting through `"Unresponsive"`, because it says nothing
+  about whether the machine has stopped.
+- **grblHAL/Simulator silently lost about 1.6% of `?` status requests during motion.**
+  It showed up as 4 of 14 `startup_while_moving_test` failures, with no crash and no real
+  disconnect. A raw-socket probe with no mhs2core involved reproduced it: 50 of 3,200
+  `?` got **no reply at all**, while every answered one came back in 30 ms or less. So
+  it was loss, not latency. **Cause:** the simulator driver's `bitsSetAtomic` /
+  `bitsClearAtomic` / `valueSetAtomic` were plain read-modify-writes; the interrupt
+  masking a real MCU uses is commented out. In the simulator the serial RX "ISR" (which
+  sets `EXEC_STATUS_REPORT` for a `?`) runs on the hardware thread, while grblHAL's main
+  loop updates the same flags word on the grbl thread, so updates interleave and get
+  lost. **Fix,** in the user's fork per their instruction: `__atomic_fetch_or` /
+  `__atomic_fetch_and` / `__atomic_exchange_n`, on branch `fix-atomic-flag-ops`, PR
+  DavidLDawes/Simulator#1. After the fix: 0 of 1,600 lost, `startup_while_moving_test`
+  passes 14 of 14, and the full suite passes 3 of 3. CI now builds the fork at that
+  commit (`f013eb2`), so `startup_while_moving_test` is back in the default suite. This
+  probably also explains the one unexplained `subscribe_test` failure during item 20. Upstream
+  `grblHAL/Simulator` has the same code; upstreaming the fix is the user's call.
 
 `simulator_suite.sh` now also reports when the simulator exits on its own before a script
 finishes, so a simulator crash can't be mistaken for a link drop. That check is how the
 simulator was ruled out as crashing here.
 
+**Re-pin when the fork PR merges.** CI's `SIMULATOR_REF` points at the fork PR's head
+commit. If that PR is squash-merged and its branch deleted, the commit will eventually be
+garbage-collected, so re-pin to the merge commit on the fork's `master`.
+
 ## What's next
 
 Everything from the original review-driven roadmap (items 1-18) is now done, and items
 19-21 added the simulator CI tier, the machine description, and startup-while-moving.
-Queued from item 21: **make `get_state()` stop reporting status timeouts as
-`"Disconnected"`**, and **find out why the Simulator is sometimes slow to answer `?` in
-real-time mode**, so `startup_while_moving_test` can join the CI suite. Otherwise, nothing
+Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
+simulator's lost status reports (fixed in the fork). One housekeeping step remains:
+**re-pin CI's `SIMULATOR_REF` once DavidLDawes/Simulator#1 merges.** Otherwise, nothing
 open is a gap in what was planned;
 what's left is either genuinely new scope this project never committed to, or small
 hardening nobody's hit a concrete need for yet:

@@ -97,7 +97,7 @@ async def main() -> int:
             state = None
             while time.monotonic() < deadline:
                 state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
-                if state["state"] not in ("Run", "Jog", "Home"):
+                if state["state"] not in ("Run", "Jog", "Home", "Unresponsive"):
                     break
                 await asyncio.sleep(0.05)
             print("final state ->", state)

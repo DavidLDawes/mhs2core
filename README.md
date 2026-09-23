@@ -210,13 +210,15 @@ straight away, then moves back:
 [grblHAL/Simulator](https://github.com/grblHAL/Simulator) compiles the real grblHAL core
 into a host program and can serve it over TCP. Every script above accepts a
 `socket://host:port` URL in place of a serial port, and `scripts/simulator_suite.sh` runs
-the six that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
-`program`, `confirm`, `limits`) against it. Each script gets its own fresh simulator. CI
-runs this on every push and PR against a pinned Simulator commit (see
-`.github/workflows/test.yml`). To run it yourself on Linux/macOS, or in Docker on Windows:
+the seven that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
+`program`, `confirm`, `limits`, `startup_while_moving`) against it. Each script gets its own
+fresh simulator. CI runs this on every push and PR against a pinned commit of the
+[DavidLDawes/Simulator](https://github.com/DavidLDawes/Simulator) fork, which carries a fix
+upstream doesn't have yet (see `.github/workflows/test.yml` and `PLAN.md` item 21). To run
+it yourself on Linux/macOS, or in Docker on Windows:
 
 ```
-git clone --recurse-submodules https://github.com/grblHAL/Simulator.git
+git clone --recurse-submodules https://github.com/DavidLDawes/Simulator.git
 cmake -S Simulator -B Simulator/build && cmake --build Simulator/build --target grblHAL_sim
 bash scripts/simulator_suite.sh Simulator/build/grblHAL_sim
 ```

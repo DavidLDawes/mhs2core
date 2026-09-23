@@ -185,7 +185,9 @@ Five files, one responsibility each:
   genuinely needs the board. Every script must **exit non-zero on failure**
   (`smoke_test.py` once always returned 0, so it couldn't gate anything), must **leave
   the machine Idle before exiting** (a `move_axis`/`jog` `ok` only means accepted - a
-  script that exits mid-move makes the next server's startup `$$` fail with `error:8`),
+  script that exits mid-move makes the next server's startup `$$` fail with `error:8`;
+  and a wait-for-Idle loop must keep waiting through `.../state`'s `"Unresponsive"`, a
+  slow or lost status reply that says nothing about whether the machine has stopped),
   and should not trust a settings value it reads as its restore baseline if an earlier
   failed run could have left it changed (see `PLAN.md` item 20).
 - For hand-driven bench work use the MCP Inspector on the `mhs2core` console script,

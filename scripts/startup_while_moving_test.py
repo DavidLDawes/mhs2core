@@ -50,7 +50,7 @@ async def wait_idle(session: ClientSession, timeout: float) -> dict:
     deadline = time.monotonic() + timeout
     while True:
         state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
-        if state["state"] not in ("Run", "Jog", "Home") or time.monotonic() > deadline:
+        if state["state"] not in ("Run", "Jog", "Home", "Unresponsive") or time.monotonic() > deadline:
             return state
         await asyncio.sleep(0.1)
 

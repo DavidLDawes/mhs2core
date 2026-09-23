@@ -667,15 +667,30 @@ async def get_state(device_id: str, ctx: Context) -> dict:
     except while disconnected, when there is nothing to poll; reports a synthetic
     "Disconnected" state instead of raising, so a client sees why rather than an
     opaque error.
+
+    Two synthetic states, deliberately distinct: "Disconnected" means the link is
+    actually down; "Unresponsive" means the link is up but no status report came
+    back in time (`error` says what happened). They used to both read "Disconnected",
+    which made a slow reply look exactly like a dropped connection - found when
+    grblHAL/Simulator was sometimes slow to answer `?` (PLAN.md item 21). Neither
+    tells you the machine's real state: a client waiting for Idle should keep
+    waiting through "Unresponsive", not treat it as "stopped".
     """
     _check_device(device_id)
-    link = _link(ctx)
+    return await _read_state(_link(ctx))
+
+
+async def _read_state(link: GrblLink, timeout: float = 3.0) -> dict:
+    """get_state()'s body, taking the link directly so it can be unit-tested against
+    a fake transport."""
     if not link.connected:
         return {"state": "Disconnected", "machine_position": None, "fields": {}}
     try:
-        status = await link.request_status()
-    except GrblLinkError:
-        return {"state": "Disconnected", "machine_position": None, "fields": {}}
+        status = await link.request_status(timeout=timeout)
+    except GrblLinkError as e:
+        if not link.connected:  # the link dropped while this request was waiting
+            return {"state": "Disconnected", "machine_position": None, "fields": {}}
+        return {"state": "Unresponsive", "machine_position": None, "fields": {}, "error": str(e)}
     return {
         "state": status.state,
         "machine_position": status.machine_position,
