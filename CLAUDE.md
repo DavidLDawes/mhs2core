@@ -18,7 +18,7 @@ something non-obvious, the same way `core/PLAN.md` is maintained in the sibling 
 
 ## Architecture
 
-Four files, one responsibility each:
+Five files, one responsibility each:
 
 - **`mhs2core/grbl_link.py`** - the transport. `GrblLink` is a long-lived asyncio
   connection to one controller, multiplexing three kinds of traffic on one serial port:
@@ -32,9 +32,14 @@ Four files, one responsibility each:
 - **`mhs2core/ownership.py`** - `ControlRegistry`, session-scoped exclusive control of the
   motion/reboot-commanding tools. No I/O, no MCP - just in-memory bookkeeping keyed by
   session object identity. Unit-tested (`tests/test_ownership.py`).
+- **`mhs2core/limits.py`** - `LimitsConfig`, per-axis soft position limits and
+  velocity/acceleration ceilings, loaded from the JSON file `MHS_LIMITS_CONFIG` points
+  at. No I/O in the module itself (`from_dict()` takes an already-parsed dict, same
+  convention as `parsing.py`) - reading the file is `server.py`'s job. Unit-tested
+  (`tests/test_limits.py`).
 - **`mhs2core/server.py`** - the MCP wiring: `FastMCP` resources and tools built on top of
-  a `GrblLink` and a `ControlRegistry`, plus the `resources/subscribe` machinery for
-  `.../state`.
+  a `GrblLink`, a `ControlRegistry`, and a `LimitsConfig`, plus the `resources/subscribe`
+  machinery for `.../state`.
 
 ## Conventions
 
@@ -92,6 +97,21 @@ Four files, one responsibility each:
   holds the ownership claim - see `ownership.py`'s module docstring. If you add a new tool,
   decide deliberately whether it commands motion/config (gate it, like `move_axis` or
   `set_setting`) or stops/reads something (never gate it), rather than defaulting either way.
+- **`MHS_LIMITS_CONFIG`'s per-axis position/velocity/acceleration limits (`limits.py`) are
+  checked *before* a line is ever sent, not after.** Position (`min`/`max`) is rejected
+  outright (`LimitExceeded`) if violated; velocity/acceleration are clamped down to the
+  configured ceiling instead, matching how grblHAL's own planner already treats a `F` word
+  above `$110`-`$117`'s max rate (capped, not refused). `move_axis`/`jog` check position
+  directly (resolving a relative move against a fresh status read first, since it's relative
+  to wherever the machine currently is right now); `set_setting` clamps `$110`-`$117`/
+  `$120`-`$127` writes, which is what keeps a rapid (G0) move - which has no `F` word of its
+  own - within the same ceiling. `run_gcode_line`/`run_gcode_program` deliberately do **not**
+  check position line by line (would need parsing arbitrary G-code - out of scope, said
+  plainly in their docstrings, same "scope honestly" pattern as above) but stay
+  velocity/acceleration-bounded regardless, since those settings clamp every move the
+  controller executes no matter how it was sent. If you add a tool that computes a target
+  position from user input, route it through `LimitsConfig.check_position()` the same way
+  rather than leaving it unchecked.
 - **Two-session contention can't be tested against real hardware.** stdio transport is one
   server process per client, so `scripts/ownership_test.py` can only prove the single-session
   path. The rejection path (a *different* session's gated call while the claim is held) is
