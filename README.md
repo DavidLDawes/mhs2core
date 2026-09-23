@@ -85,7 +85,9 @@ set MHS_SERIAL_PORT=COM6
 `MHS_DEVICE_ID` (default `pico1`) is the `{device_id}` this server answers to in every
 resource URI. `MHS_LIMITS_CONFIG` (unset by default - no limits enforced), if set, points
 at a JSON file of per-axis position/velocity/acceleration limits; see `limits.example.json`
-and the "per-axis limits" note above.
+and the "per-axis limits" note above. If the controller is still moving when the server
+starts, startup waits up to `MHS_STARTUP_IDLE_WAIT_S` (default 30) seconds for it to go
+Idle, instead of failing.
 
 ## Manual bench work
 
@@ -193,6 +195,14 @@ started without `MHS_LIMITS_CONFIG`, restores the original values and position:
 
 ```
 .venv\Scripts\python scripts/limits_test.py COM6
+```
+
+`scripts/startup_while_moving_test.py` verifies the server starts cleanly while the
+controller is still moving. It sends a ~3 s move over a raw connection, starts the server
+straight away, then moves back:
+
+```
+.venv\Scripts\python scripts/startup_while_moving_test.py COM6
 ```
 
 ## Running the hardware scripts against grblHAL/Simulator
