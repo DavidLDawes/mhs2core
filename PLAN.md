@@ -377,3 +377,63 @@ hardening nobody's hit a concrete need for yet:
   to run faster than what's been used on the bench so far.
 - **Small hardening**: pruning `_jobs`/`_subscribers` for a long-lived deployment
   rather than a bench session (see "Known limitations" in `CLAUDE.md`).
+
+### Device abstraction: the seam, deliberately not built yet
+
+Decided 2026-09-23, once the suite ran against both the Pico and grblHAL/Simulator: **don't
+build a driver/device abstraction yet.** Those are two instances of the *same* device kind
+over two transports (USB serial vs `socket://`), and pyserial's URL handling already
+covers that with no abstraction. Their one behavioral difference, `$REBOOT` support,
+shows up through the protocol itself (`error:3`), not as special-case code. An interface
+designed against one protocol would guess at the shape a second one needs. Revisit when
+any of these happens:
+
+- **a second device kind** - the open-mhs arm, a Marlin printer, a thermal controller
+  (`MHS-PROPOSAL.md` §4 uncertainty 2);
+- **one server driving several controllers at once** - the separate multi-device item
+  above, orthogonal to this one;
+- **board differences leaking into code** - `if simulator:`/`if pico:` branches in
+  `server.py` or `scripts/`.
+
+What the seam looks like today, so that decision starts from facts rather than a re-read of
+`server.py`. **Everything `server.py` uses from `grbl_link.py`:**
+
+| Surface | Used by |
+|---|---|
+| `GrblLink(port, on_status=, on_connection_change=)`, `connect()`, `close()` | `app_lifespan` |
+| `send_command(line) -> list[str]` (raises `GrblCommandError` / `GrblLinkError`) | nearly every resource and tool, and `_run_job` |
+| `send_realtime(name)` + `REALTIME_BYTES` (the allowed names) | `send_realtime_command`, `emergency_stop` |
+| `request_status() -> GrblStatus` | `.../state`, relative-move limit checks, the polling fallback |
+| `connected` | `.../state`, `enable_native_auto_report` |
+| `get_auto_report_interval()`, `set_auto_report_interval(ms)`, `reboot()` | `app_lifespan`, `enable_native_auto_report` |
+| `GrblStatus` (`state`, `fields`, `machine_position`) | `.../state`, the `on_status` hook, the synthetic `"Disconnected"` state |
+
+Not used: `latest_status`, `latest_alarm`.
+
+**The important finding: that table is the *transport* seam, and it is not where the
+grblHAL coupling lives.** `send_command()` just moves opaque lines. The device-specific
+knowledge sits one layer up, spread through `server.py`'s tool/resource bodies and
+`parsing.py`:
+- the command vocabulary: `$I`, `$$`, `$PINS`, `$SPINDLESH`, `$SED=n`, `$EA`, `$EE`,
+  `$H<axes>`, `$J=G91 ...`, `G90`/`G91` + `G0`/`G1 ... F`, `$481`, `$REBOOT`;
+- the setting numbers: `$100`-`$107` (axis count), `$110+i`/`$120+i`
+  (`MAX_RATE_SETTING_BASE`/`ACCELERATION_SETTING_BASE`, which the limits clamp depends
+  on);
+- the response shapes: `[TAG:...]`, `$n=value`, `<State|MPos:...>`, `ok`/`error:N`,
+  `ALARM:`;
+- the realtime byte set, and its assumption that realtime commands exist at all.
+
+So a real device abstraction would be **two layers, not one**:
+1. **A transport** (roughly `GrblLink` as it is): framing, one command in flight at a
+   time, out-of-band bytes, pushed status, reconnect. Parts of it are already
+   grbl-shaped: `<...>` status parsing and `ok`/`error:N` termination.
+2. **A device model** above it: "list axes", "read/write setting", "jog", "home",
+   "stream program", "stop", which each device kind implements in its own command
+   vocabulary.
+
+`server.py`'s tools would then be written against layer 2. The MCP-side safety
+machinery - `ControlRegistry`, confirm-before-run, `LimitsConfig` - stays device-neutral
+as it is, except `_clamp_setting_line()`, which is grblHAL `$`-setting syntax and would
+move into the grblHAL device model. Expect that refactor to touch most of `server.py`'s
+12 tools and 8 resources, and fold in `MHS-PROPOSAL.md` §4 uncertainty 6 (whether to adopt an external
+schema) when it happens.
