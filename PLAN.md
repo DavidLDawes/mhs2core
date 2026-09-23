@@ -6,9 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-23 (`grbl_link.py`'s multiplexing logic is now unit-tested against a
-mocked serial transport - see item 16 - closing the one item left from the original
-review-driven roadmap).
+Last updated 2026-09-23 (a second CI tier runs six of the hardware scripts against
+grblHAL/Simulator on every push - item 19 - and three real bugs it surfaced are fixed).
 
 | # | Item | Status |
 |---|---|---|
@@ -27,9 +26,10 @@ review-driven roadmap).
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
-| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (97 tests) + GitHub Actions |
+| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (101 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
+| 19 | Simulator CI tier: six hardware scripts against grblHAL/Simulator on every push | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -313,11 +313,59 @@ script's own docstring) - restoring it needs a session that isn't enforcing it.
 .venv\Scripts\python scripts/limits_test.py COM6
 ```
 
+### Simulator CI tier (item 19)
+
+[grblHAL/Simulator](https://github.com/grblHAL/Simulator) compiles the real grblHAL core
+into a host executable. Its `-p <port>` mode serves the controller's line protocol over
+raw TCP, and pyserial's `socket://host:port` URLs mean `GrblLink` talks to it with **no
+code change** - `MHS_SERIAL_PORT=socket://127.0.0.1:5000`. `scripts/simulator_suite.sh`
+runs six hardware scripts against it (`smoke`, `ownership`, `subscribe`, `program`,
+`confirm`, `limits`), and `.github/workflows/test.yml`'s `simulator` job builds a pinned
+Simulator commit (`91eda77`, core `d7aaee3`) and runs that suite on every push and PR.
+That's the full stdio MCP client -> server -> `GrblLink` -> real firmware parser/planner
+path in CI, not just the mocked-transport unit tests - but it is **not** a replacement
+for the bench: `reconnect_test.py` and `native_autoreport_test.py` stay Pico-only (the
+Simulator has no `hal.reboot`, so `$REBOOT` answers `error:3` and the connection never
+drops), as do `$PINS`/aux ports (none registered in the Simulator driver) and anything
+timing-sensitive (it runs in "approximate" real time).
+
+**Three real bugs came out of the first run against it** - none of them visible on the
+Pico, all fixed here and re-verified on the Pico (`native_autoreport_test`,
+`reconnect_test`, `program_test` all pass):
+
+- **`scripts/program_test.py` was stale.** Its 41-line program for exercising
+  `cancel_job` is over `MHS_CONFIRM_LINE_THRESHOLD` but never passed `confirm=True`, so
+  `run_gcode_program` correctly returned a preview with no `job_id` and the script died
+  with a `KeyError`. It was written in the same commit as the confirmation model; it now
+  passes `confirm=True`.
+- **`GrblLink.reboot()` could leave its reply for the next command.** It wrote `$REBOOT`
+  outside `_cmd_lock` and never read a reply - fine on the Pico, where the port vanishes
+  first, but a controller that *answers* (the Simulator's `error:3`, or any firmware that
+  sends `ok` before resetting) left that reply queued, and the next, unrelated command
+  consumed it: `$481=0` was "rejected" with an `error:3` it never received. Same bug class
+  as the stale disconnect sentinel (item 11). `reboot()` now holds `_cmd_lock` and waits
+  until it has actually seen the disconnect: `error:N` raises `GrblCommandError`, a bare
+  `ok` keeps it waiting for the drop, and a controller that does neither raises
+  `GrblLinkError` after `timeout`. Five mocked-transport regression tests, each confirmed
+  to fail against the old implementation.
+- **`enable_native_auto_report` could claim success without rebooting anything.** It
+  checked `link.connected` - which on the Simulator had never gone `False` - and
+  returned "applied and reconnected". With `reboot()` now returning only after a real
+  drop, that wait is genuine; a refused reboot now raises, saying `$481` was written but
+  won't take effect until a real reboot or power cycle.
+
+Three Simulator gotchas `simulator_suite.sh` encodes, each found the hard way: pass `-n`
+(otherwise every response line gets a `#` prefix and `GrblLink` never sees its `ok`); it
+ignores `SIGTERM`, so a plain `kill`/`pkill` leaves it running and the next instance
+silently fails to bind - hence `kill -9` and a fresh port per script; and a fresh
+simulator restores default settings byte by byte on first boot, which in real-time mode
+(`-t 1`, needed by `program_test`'s cancel check) made the server's startup `$$` fail with
+`error:7` - hence one seeded settings file copied into every instance.
+
 ## What's next
 
-Everything from the original review-driven roadmap (items 1-18) is now done - the last
-piece, `grbl_link.py`'s own multiplexing/reconnect logic under a mocked serial
-transport, is covered above. Nothing currently open is a gap in what was planned;
+Everything from the original review-driven roadmap (items 1-18) is now done, and item
+19 put six of the hardware scripts into CI. Nothing currently open is a gap in what was planned;
 what's left is either genuinely new scope this project never committed to, or small
 hardening nobody's hit a concrete need for yet:
 

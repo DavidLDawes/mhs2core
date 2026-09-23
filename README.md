@@ -161,3 +161,24 @@ started without `MHS_LIMITS_CONFIG`, restores the original values and position:
 ```
 .venv\Scripts\python scripts/limits_test.py COM6
 ```
+
+## Running the hardware scripts against grblHAL/Simulator
+
+[grblHAL/Simulator](https://github.com/grblHAL/Simulator) compiles the real grblHAL core
+into a host program and can serve it over TCP. Every script above accepts a
+`socket://host:port` URL in place of a serial port, and `scripts/simulator_suite.sh` runs
+the six that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
+`program`, `confirm`, `limits`) against it. Each script gets its own fresh simulator. CI
+runs this on every push and PR against a pinned Simulator commit (see
+`.github/workflows/test.yml`). To run it yourself on Linux/macOS, or in Docker on Windows:
+
+```
+git clone --recurse-submodules https://github.com/grblHAL/Simulator.git
+cmake -S Simulator -B Simulator/build && cmake --build Simulator/build --target grblHAL_sim
+bash scripts/simulator_suite.sh Simulator/build/grblHAL_sim
+```
+
+Passing against the simulator doesn't replace the bench board.
+`reconnect_test.py` and `native_autoreport_test.py` only pass on real hardware, because
+the simulator can't reboot. `$PINS`/aux ports and real timing also differ. See
+`PLAN.md` item 19.

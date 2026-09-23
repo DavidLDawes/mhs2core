@@ -343,8 +343,9 @@ async def test_command_in_flight_during_a_disconnect_gets_a_clean_error(sequence
 @pytest.mark.asyncio
 async def test_disconnect_with_nothing_in_flight_does_not_leave_a_stale_sentinel(sequencer, monkeypatch):
     """Regression test for the real bug PLAN.md documents: _mark_disconnected() used
-    to unconditionally enqueue a "disconnected" sentinel reply. reboot() (and any
-    other disconnect with no send_command() waiting) doesn't consume it itself, so
+    to unconditionally enqueue a "disconnected" sentinel reply. A disconnect with no
+    command waiting (originally reboot(), which then didn't hold the lock; today an
+    unplug or reset while idle) has nobody to consume it, so
     it used to sit in the reply queue and get wrongly handed to the *next*, unrelated
     send_command() after reconnecting - reporting a spurious failure for a command
     that actually succeeded. _mark_disconnected() now only enqueues the sentinel
@@ -360,8 +361,7 @@ async def test_disconnect_with_nothing_in_flight_does_not_leave_a_stale_sentinel
     link = GrblLink("FAKE")
     await link.connect()
 
-    # Disconnect with nothing in flight - like reboot(), which doesn't go through
-    # send_command().
+    # Disconnect with nothing in flight - an unplug or reset while idle.
     transport1.feed_eof()
 
     # Wait for the supervisor to notice the drop and reconnect via transport2 -
@@ -481,18 +481,115 @@ async def test_set_auto_report_interval_writes_the_setting_line(linked):
     await task
 
 
+async def _wait_for_writer(link: GrblLink, transport: FakeTransport) -> None:
+    """Poll for the reconnect to land on `transport` specifically - see the
+    stale-sentinel test above for why `connected` alone can false-positive."""
+    for _ in range(300):
+        if link._writer is transport:
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("never reconnected to the expected transport")
+
+
 @pytest.mark.asyncio
-async def test_reboot_writes_directly_without_the_cmd_lock(linked):
-    """reboot() deliberately doesn't go through send_command() - there's no reply
-    worth waiting for given the disconnect that follows. Confirm it writes
-    immediately even with a line command already holding the lock."""
+async def test_reboot_waits_for_an_in_flight_command_first(linked):
+    """reboot() takes _cmd_lock like send_command(), so it can't interleave with a
+    line command that's still waiting for its reply."""
     link, transport = linked
     cmd_task = asyncio.create_task(link.send_command("G0 X1"))
     await asyncio.sleep(0)
-    assert transport.written == [b"G0 X1\n"]
-
-    await link.reboot()
-    assert transport.written == [b"G0 X1\n", b"$REBOOT\n"]
+    reboot_task = asyncio.create_task(link.reboot(timeout=0.5))
+    await asyncio.sleep(0)
+    assert transport.written == [b"G0 X1\n"]  # $REBOOT held back behind the lock
 
     transport.feed("ok")
     await cmd_task
+    await asyncio.sleep(0)
+    assert transport.written == [b"G0 X1\n", b"$REBOOT\n"]
+    transport.feed_eof()
+    await reboot_task
+
+
+@pytest.mark.asyncio
+async def test_reboot_returns_once_the_controller_drops_and_leaves_nothing_stale(sequencer, monkeypatch):
+    monkeypatch.setattr("mhs2core.grbl_link.RECONNECT_BACKOFF", (0.01,))
+    transport1, transport2 = FakeTransport(), FakeTransport()
+    sequencer.push(transport1)
+    sequencer.push(transport2)
+    link = GrblLink("FAKE")
+    await link.connect()
+
+    reboot_task = asyncio.create_task(link.reboot(timeout=1.0))
+    await asyncio.sleep(0)
+    assert transport1.written == [b"$REBOOT\n"]
+    transport1.feed_eof()
+    await reboot_task  # returns on the disconnect sentinel, doesn't raise
+
+    await _wait_for_writer(link, transport2)
+    task = asyncio.create_task(link.send_command("$X"))
+    await asyncio.sleep(0)
+    transport2.feed("ok")
+    assert await task == []
+    await link.close()
+
+
+@pytest.mark.asyncio
+async def test_reboot_ok_before_the_drop_is_not_left_for_the_next_command(sequencer, monkeypatch):
+    """A controller that acknowledges $REBOOT with `ok` before resetting: that ok
+    must be consumed by reboot() itself, not handed to the next command after
+    reconnecting (which would then 'succeed' without its own reply)."""
+    monkeypatch.setattr("mhs2core.grbl_link.RECONNECT_BACKOFF", (0.01,))
+    transport1, transport2 = FakeTransport(), FakeTransport()
+    sequencer.push(transport1)
+    sequencer.push(transport2)
+    link = GrblLink("FAKE")
+    await link.connect()
+
+    reboot_task = asyncio.create_task(link.reboot(timeout=1.0))
+    await asyncio.sleep(0)
+    transport1.feed("ok")
+    await asyncio.sleep(0.01)
+    assert not reboot_task.done()  # an ok alone isn't the reboot - still waiting for the drop
+    transport1.feed_eof()
+    await reboot_task
+
+    await _wait_for_writer(link, transport2)
+    task = asyncio.create_task(link.send_command("$$"))
+    await asyncio.sleep(0)
+    transport2.feed("$481=200")
+    transport2.feed("ok")
+    assert await task == ["$481=200"]  # its own reply, not the stale ok
+    await link.close()
+
+
+@pytest.mark.asyncio
+async def test_reboot_refused_raises_and_does_not_poison_the_next_command(linked):
+    """Regression test for the bug grblHAL/Simulator exposed: a build without
+    hal.reboot answers `$REBOOT` with error:3 and stays connected. reboot() used to
+    write $REBOOT without reading any reply, so that error:3 was handed to the next
+    command instead ($481=0 in native_autoreport_test, rejected for no reason)."""
+    link, transport = linked
+    reboot_task = asyncio.create_task(link.reboot(timeout=1.0))
+    await asyncio.sleep(0)
+    transport.feed("error:3")
+    with pytest.raises(GrblCommandError) as exc_info:
+        await reboot_task
+    assert exc_info.value.reply == "error:3"
+    assert link.connected is True
+
+    task = asyncio.create_task(link.send_command("$481=0"))
+    await asyncio.sleep(0)
+    transport.feed("ok")
+    assert await task == []  # would have raised GrblCommandError(error:3) before the fix
+
+
+@pytest.mark.asyncio
+async def test_reboot_times_out_if_the_controller_neither_refuses_nor_drops(linked):
+    link, transport = linked
+    with pytest.raises(GrblLinkError):
+        await link.reboot(timeout=0.05)
+    # The lock was released, so ordinary commands still work afterward.
+    task = asyncio.create_task(link.send_command("$X"))
+    await asyncio.sleep(0)
+    transport.feed("ok")
+    await task
