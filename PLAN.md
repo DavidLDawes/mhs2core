@@ -469,6 +469,20 @@ are now fixed.**
 finishes, so a simulator crash can't be mistaken for a link drop. That check is how the
 simulator was ruled out as crashing here.
 
+**The simulator fix exposed a latent race in the scripts themselves.** In CI, against the
+fixed simulator, `limits_test` read X=14.984 mid-move. Its wait-for-Idle had accepted a
+single `Idle` read taken right after `move_axis`'s `ok`, which means *accepted*, before
+motion had even started. Faster, reliable status replies made that gap reachable. Every
+script's wait loop now requires three non-moving reads in a row, ~50 ms apart, with an
+unchanged position. After that: the full suite passed 4 of 4 against the fork build, and
+`smoke`/`program`/`limits`/`startup_while_moving` all pass on the Pico.
+
+**Seen once, not explained:** in one Pico run of `smoke_test`, the second
+`capabilities` read got no reply to `$I` within 30 s. It was the first run after ~40
+minutes idle, the same read had just worked in that session, and 5 immediate reruns all
+passed. Nothing in this change touches that path. Worth watching for: if it recurs, the
+first suspect is the USB CDC link after a long idle, not the protocol code.
+
 **Re-pin when the fork PR merges.** CI's `SIMULATOR_REF` points at the fork PR's head
 commit. If that PR is squash-merged and its branch deleted, the commit will eventually be
 garbage-collected, so re-pin to the merge commit on the fork's `master`.

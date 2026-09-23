@@ -47,12 +47,22 @@ def start_move_raw(port: str) -> str:
 
 
 async def wait_idle(session: ClientSession, timeout: float) -> dict:
-    deadline = time.monotonic() + timeout
+    # "Settled" = three non-moving reads in a row with the same position. A single
+    # Idle read isn't enough: right after a move's `ok` (accepted, not started) the
+    # controller can still report Idle before motion begins - seen in CI, where
+    # limits_test read X=14.984 mid-move after a lone Idle.
+    deadline, streak, last = time.monotonic() + timeout, 0, None
     while True:
         state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
-        if state["state"] not in ("Run", "Jog", "Home", "Unresponsive") or time.monotonic() > deadline:
+        key = (state["state"], tuple(state["machine_position"] or ()))
+        if state["state"] in ("Run", "Jog", "Home", "Unresponsive"):
+            streak = 0
+        else:
+            streak = streak + 1 if key == last else 1
+        if streak >= 3 or time.monotonic() > deadline:
             return state
-        await asyncio.sleep(0.1)
+        last = key
+        await asyncio.sleep(0.05)
 
 
 async def main() -> int:

@@ -56,10 +56,21 @@ async def get_settings(session: ClientSession) -> dict:
 
 
 async def wait_idle(session: ClientSession, timeout: float) -> None:
-    deadline = time.monotonic() + timeout
+    # "Settled" = three non-moving reads in a row with the same position. A single
+    # Idle read isn't enough: right after a move's `ok` (accepted, not started) the
+    # controller can still report Idle before motion begins - seen in CI, where
+    # limits_test read X=14.984 mid-move after a lone Idle.
+    deadline, streak, last = time.monotonic() + timeout, 0, None
     while time.monotonic() < deadline:
-        if (await get_state(session))["state"] not in ("Run", "Jog", "Home", "Unresponsive"):
-            return
+        state = await get_state(session)
+        key = (state["state"], tuple(state["machine_position"] or ()))
+        if state["state"] in ("Run", "Jog", "Home", "Unresponsive"):
+            streak = 0
+        else:
+            streak = streak + 1 if key == last else 1
+            if streak >= 3:
+                return
+        last = key
         await asyncio.sleep(0.05)
     raise TimeoutError(f"still not idle after {timeout}s")
 
