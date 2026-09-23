@@ -199,3 +199,103 @@ MCP Python SDK and `pyserial`, reusing `serial_bridge.py`'s protocol handling di
 than reimplementing it. That's enough to prove the MCP mapping end to end against real
 hardware using the same USB link and protocol already in daily use, before spending design
 effort generalizing to device classes that don't exist on the bench yet.
+
+## 6. Status: what was actually built
+
+This section was added after the fact, once `mhs2core` existed and had been run against the
+bench board repeatedly — it's a summary cross-referenced against §2/§3/§4/§5 above, not a
+restatement of them. `PLAN.md` is the living, detailed version of this (status table, what
+was learned, what's left); this section just closes the loop on the specific questions this
+proposal raised. Everything below marked **done** has been verified against the real
+grblHAL/RP2040 controller on the bench, not just read through — see `PLAN.md` for how, and
+`README.md`'s "Verifying against real hardware" section for the scripts that do it.
+
+**§5's suggested starting point — all nine items done, verified on hardware.** `info`,
+`capabilities`, `settings`, `settings/{n}/description`, `state` (subscribed),
+`run_gcode_line`, `move_axis`, `home`, `send_realtime_command`, `emergency_stop`. Built in
+Python against `mcp<2`'s `FastMCP` and `pyserial-asyncio`, reusing `serial_bridge.py`'s
+send-and-wait protocol rather than reimplementing it, exactly as proposed.
+
+**§2's resource table — done, with one deliberate gap against what this section originally
+asked for.** `alarms`, `errors`, and `jobs/{job_id}` were added beyond the starting point,
+alongside the original nine. The gap: this section said `device://{id}/jobs/{job_id}`
+"should be subscribed, not polled" — it isn't. `run_gcode_program()` returns a job handle and
+reports progress via `notifications/progress` (the `progressToken` mechanism, for a client
+connected and watching live) plus plain polling of `.../jobs/{job_id}` (for anything that
+outlives the call). Only `.../state` actually implements `resources/subscribe` in this build
+(`server.py` rejects a subscribe attempt on any other URI). `progressToken` covers the
+"live progress while connected" case this section cared about; the "resuming a disconnected
+client's view" case it also named is poll-only here, not pushed - a real, narrower-than-asked
+answer, not an oversight.
+
+**§2's tool table — the grblHAL-shaped half is done; the two device-class tools aren't, on
+purpose.** `move_axis`, `jog`, `home`, `run_gcode_line`, `run_gcode_program`, `set_setting`,
+`send_realtime_command`, and `emergency_stop` (its own parameterless tool, exactly as this
+section argued for) are all built and verified. `set_temperature` and `move_joint`/
+`move_pose` were never built - there's no thermal-controller or robot-arm hardware on the
+bench to build or verify them against, and §4 uncertainty 2 already flagged this as a
+lower-risk choice than guessing at those shapes speculatively. Still open if that hardware
+ever shows up.
+
+**§3's architecture questions:**
+
+- **Ownership** - done. `mhs2core/ownership.py`'s `ControlRegistry` is the acquire/release
+  model this section named as its first option, chosen for the reason this section gave
+  (first-connected-wins is too weak; a full arbiter is more machinery than one transport
+  justifies). Unit-tested plus verified on hardware from one session's point of view; the
+  genuine two-session rejection path can't be produced against real hardware over stdio
+  (one server process per client) and is covered by mocked-session unit tests instead - see
+  `PLAN.md` item 13.
+- **USB reliability** - done. `GrblLink` reconnects on its own with backoff after an unplug,
+  a driver-triggered reset, or a deliberate `$REBOOT`, and surfaces the gap to `.../state`
+  subscribers as a synthetic `"Disconnected"` state exactly as this section asked, rather
+  than hanging a pending call. See `PLAN.md` items 11-12.
+- **Reachability** - not pursued, and still moot for the reason this section gave: MHS only
+  ever speaks stdio to one local client. No SSE/HTTP transport was built; §4 uncertainty 5
+  is unchanged from "not settled here."
+- **Notification cadence** - not addressed. Auto-reports (native `$481` push or this
+  server's own polling fallback) are relayed straight through to subscribers with no
+  coalescing or rate-limiting. Hasn't caused a problem on the bench at the poll intervals
+  used so far, but that's a property of how it's been run, not something this build decided
+  or tested at a faster cadence - still exactly as unsettled as this section originally said.
+
+**§4's uncertainties, one by one:**
+
+1. **Ownership/exclusivity** - resolved; see above.
+2. **How generic the capability manifest should be** - resolved the way this section's lower-
+   risk option suggested: `capabilities` stayed grblHAL-shaped (axes from `$100`-`$107`, aux
+   ports from `$PINS`, spindles from `$SPINDLESH`, coolant from `$I`'s `OPT` tag), not a
+   speculative cross-hardware schema. Genuinely still open if non-grblHAL hardware ever needs
+   supporting.
+3. **Safety/authorization model** - resolved, and then extended beyond what this section
+   asked. `run_gcode_program` enforces confirmation itself (a plain `confirm` argument, not
+   elicitation) over `MHS_CONFIRM_LINE_THRESHOLD` lines - the "defense in depth" half of this
+   uncertainty, decided concretely. Beyond that: `mhs2core/limits.py`'s `MHS_LIMITS_CONFIG`
+   adds a second, independent safety layer this proposal never anticipated - per-axis
+   position `[min, max]` (rejected outright if violated) and velocity/acceleration ceilings
+   (clamped, not rejected) enforced across `move_axis`, `jog`, `set_setting`,
+   `run_gcode_line`, and `run_gcode_program` before anything reaches the controller. See
+   `PLAN.md` item 18, including a real bug a hardware run of this found (a clamp that
+   `set_setting` enforced but `run_gcode_line` initially didn't, for the identical setting).
+4. **MCP elicitation maturity** - resolved by not depending on it: the plain-argument
+   propose-then-confirm pattern above was chosen specifically because it works identically
+   regardless of a client's elicitation support, rather than this proposal's open question
+   being separately investigated and settled on its own terms.
+5. **Transport** - not pursued; still stdio-only, still an open question if remote agents are
+   ever wanted.
+6. **Adopting an existing manifest standard (MTConnect, ROS)** - not pursued; `capabilities`
+   stayed grblHAL-shaped rather than adopting an external schema, same as uncertainty 2. Still
+   open, same condition: only worth revisiting against hardware that isn't grblHAL-shaped.
+
+**What's left, concretely** (see `PLAN.md` for the full, current list): everything in this
+proposal's original scope - the starting point, subscribe, ownership, the remaining
+resources/tools, and the safety model - is built and verified on hardware, plus the
+limits layer this proposal didn't originally ask for. The one remaining piece of unfinished
+*testing* (not missing functionality) is `grbl_link.py`'s own multiplexing logic (line
+replies vs. realtime bytes vs. status reports vs. a mid-command disconnect, arriving
+interleaved on one stream) - still not covered without a mocked serial transport, since
+`pytest`'s unit suite can't exercise a real port and hardware scripts only prove the happy
+path they're written to exercise. Everything else genuinely open is exactly what §4 already
+named as unresolved and not yet needed: multi-device/SSE-HTTP transport, a generalized
+cross-hardware capability schema, `jobs/{job_id}` as a true subscribed resource, and
+notification-cadence coalescing.

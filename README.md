@@ -2,9 +2,11 @@
 
 An MCP server for grblHAL-based hardware — MHS ("MCP-like Hardware Server"), talking to a
 grblHAL controller over USB serial. See `MHS-PROPOSAL.md` for the design this implements
-and `PLAN.md` for what's built, what was learned building it, and what's next.
+(and its own §6 for how the finished build maps back onto that design) and `PLAN.md` for
+what's built, what was learned building it, and what's next.
 
-Covers everything in `MHS-PROPOSAL.md`'s design against one grblHAL/RP2040 controller:
+Covers everything in `MHS-PROPOSAL.md`'s design against one grblHAL/RP2040 controller, plus
+one thing beyond it - per-axis position/velocity/acceleration limits, below:
 
 - **Resources**: `info`, `capabilities` (axes, aux ports, spindles, coolant),
   `settings`, a setting's description, `alarms`, `errors`, `state` (subscribable, see
@@ -30,10 +32,14 @@ over MCP elicitation - see `PLAN.md` item 15.
 velocity/acceleration ceiling (see `limits.example.json`, `mhs2core/limits.py`) - checked
 before anything reaches the controller. `move_axis`/`jog` reject a target outside an
 axis's `[min, max]` outright; a `feed_rate` above its `max_velocity` is clamped down to it
-instead. `set_setting` clamps a `$110`-`$117`/`$120`-`$127` (max rate/acceleration) write
-the same way, which is what keeps a rapid (G0) move within the same ceiling too. An axis
-absent from the config is unrestricted; unset entirely, nothing is restricted - see
-`mhs2core/server.py`'s module docstring.
+instead. A `$110`-`$117`/`$120`-`$127` (max rate/acceleration) write is clamped the same
+way regardless of which tool sends it - `set_setting`, `run_gcode_line`, and
+`run_gcode_program` all route through the same clamp, which is what keeps a rapid (G0)
+move within the ceiling too (G0 has no `F` word of its own - its rate comes from
+`$110`-`$117` directly) and what stops the ceiling from being bypassed by writing the
+setting as a plain line instead of calling `set_setting`. An axis absent from the config
+is unrestricted; unset entirely, nothing is restricted - see `mhs2core/server.py`'s module
+docstring.
 
 `device://{id}/state` supports `resources/subscribe` — see `mhs2core/server.py`'s module
 docstring for how pushes are sourced (grblHAL's own `$481` auto-report if already turned on,
@@ -143,9 +149,10 @@ call with `confirm=True` runs it, and a short program needs no confirmation:
 `scripts/limits_test.py` verifies `MHS_LIMITS_CONFIG` enforcement specifically - a
 temporary config restricting X - a rejected out-of-range `move_axis`/`jog` (position
 unchanged), an accepted in-range one with an over-ceiling `feed_rate` (clamped, not
-rejected, and the machine lands at the target), and `set_setting` clamping `$110`/`$120`
-writes above the configured ceiling (verified by reading the settings back, not just
-trusting "ok"):
+rejected, and the machine lands at the target), and both `set_setting` *and*
+`run_gcode_line` clamping `$110`/`$120` writes above the configured ceiling the same way
+(verified by reading the settings back, not just trusting "ok") - then a second session,
+started without `MHS_LIMITS_CONFIG`, restores the original values and position:
 
 ```
 .venv\Scripts\python scripts/limits_test.py COM6
