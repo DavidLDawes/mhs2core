@@ -103,15 +103,21 @@ Five files, one responsibility each:
   configured ceiling instead, matching how grblHAL's own planner already treats a `F` word
   above `$110`-`$117`'s max rate (capped, not refused). `move_axis`/`jog` check position
   directly (resolving a relative move against a fresh status read first, since it's relative
-  to wherever the machine currently is right now); `set_setting` clamps `$110`-`$117`/
-  `$120`-`$127` writes, which is what keeps a rapid (G0) move - which has no `F` word of its
-  own - within the same ceiling. `run_gcode_line`/`run_gcode_program` deliberately do **not**
-  check position line by line (would need parsing arbitrary G-code - out of scope, said
-  plainly in their docstrings, same "scope honestly" pattern as above) but stay
-  velocity/acceleration-bounded regardless, since those settings clamp every move the
-  controller executes no matter how it was sent. If you add a tool that computes a target
-  position from user input, route it through `LimitsConfig.check_position()` the same way
-  rather than leaving it unchecked.
+  to wherever the machine currently is right now). A `$110`-`$117`/`$120`-`$127` write is
+  clamped by `_clamp_setting_line()`, one helper **shared by `set_setting`, `run_gcode_line`,
+  and `run_gcode_program`'s per-line streaming - deliberately all three, not just
+  `set_setting`.** A hardware run of `scripts/limits_test.py` caught a real bug from an
+  earlier version that clamped `set_setting` only: `run_gcode_line("$110=<value>")` wrote
+  the raw value straight through, unclamped, bypassing the exact ceiling `set_setting`
+  enforced for the identical setting (see `PLAN.md` item 18). If you add another path that
+  can put a raw `$`-setting line on the wire, route it through `_clamp_setting_line()` too -
+  don't assume `set_setting`'s own clamp covers it, that's exactly the bug that shipped
+  once. `run_gcode_line`/`run_gcode_program` deliberately do **not** check *position* line by
+  line (would need parsing arbitrary G-code - out of scope, said plainly in their
+  docstrings, same "scope honestly" pattern as above); prefer `move_axis`/`jog` for anything
+  that needs position enforced. If you add a tool that computes a target position from user
+  input, route it through `LimitsConfig.check_position()` the same way rather than leaving
+  it unchecked.
 - **Two-session contention can't be tested against real hardware.** stdio transport is one
   server process per client, so `scripts/ownership_test.py` can only prove the single-session
   path. The rejection path (a *different* session's gated call while the claim is held) is

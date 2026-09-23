@@ -1,11 +1,14 @@
 """MHS: an MCP server exposing one grblHAL controller over USB serial.
 
-Scope, deliberately: exactly what MHS-PROPOSAL.md's "Suggested starting point" lists -
-info, capabilities, settings, state (subscribable - see below), run_gcode_line,
-move_axis, home, send_realtime_command, emergency_stop - against the single
-grblHAL/RP2040 controller on the bench. Not a multi-device registry, not a generalized
-capability-manifest schema; both are explicitly deferred (proposal §4, uncertainties 1
-and 2) until this slice is proven against real hardware.
+Covers all of MHS-PROPOSAL.md's "suggested starting point" (§5) plus everything built on
+top of it since: `alarms`/`errors`, `set_setting`, `jog`, `run_gcode_program` (+
+`jobs/{job_id}` and progress), the acquire/release ownership model (`ownership.py`), the
+confirm-required safety model, and per-axis position/velocity/acceleration limits
+(`limits.py`, `MHS_LIMITS_CONFIG`) - see MHS-PROPOSAL.md §6 for the full map from proposal
+to what actually shipped, and PLAN.md for the current status table. Still scoped,
+deliberately, to the single grblHAL/RP2040 controller on the bench: not a multi-device
+registry, not a generalized cross-hardware capability-manifest schema, and no thermal/
+robot-arm tool classes - proposal §4 uncertainties 2 and 6, still open, not yet needed.
 
 Run it with the serial port set:
 
