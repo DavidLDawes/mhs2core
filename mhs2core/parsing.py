@@ -141,6 +141,15 @@ def parse_coolant_capabilities(info_tags: dict[str, str]) -> dict[str, bool]:
     return {"flood": True, "mist": "M" in letters}
 
 
+def parse_newopt_flags(info_tags: dict[str, str]) -> set[str]:
+    """`$I`'s `[NEWOPT:...]` tag as a set of flags - e.g. the bench Pico's
+    `ENUMS,RT+,ES,REBOOT,TC,SED,RTC`. Only presence matters to this project so far:
+    `REBOOT` is listed only when the driver sets `hal.reboot` (core/report.c), so it's
+    what tells a Pico that can apply `$481` via `$REBOOT` apart from grblHAL/Simulator,
+    whose `$REBOOT` answers `error:3`."""
+    return {flag for flag in info_tags.get("NEWOPT", "").split(",") if flag}
+
+
 def _parse_code_catalog(lines: list[str], tag: str) -> dict[int, str]:
     """Shared shape behind `[ALARMCODE:id||description]` (`$EA`) and
     `[ERRORCODE:id||description]` (`$EE`) - a code catalog, one entry per line, the

@@ -8,7 +8,10 @@ what's built, what was learned building it, and what's next.
 Covers everything in `MHS-PROPOSAL.md`'s design against one grblHAL/RP2040 controller, plus
 one thing beyond it - per-axis position/velocity/acceleration limits, below:
 
-- **Resources**: `info`, `capabilities` (axes, aux ports, spindles, coolant),
+- **Resources**: `info`, `capabilities` (axes with controller ceilings and any
+  `MHS_LIMITS_CONFIG` limits, homing/hard/soft-limit status, whether it can reboot, aux
+  ports, spindles, coolant, and a plain-language `description` of this machine generated
+  from those facts),
   `settings`, a setting's description, `alarms`, `errors`, `state` (subscribable, see
   below), `jobs/{job_id}`.
 - **Tools**: `run_gcode_line`, `set_setting`, `run_gcode_program` (+ `cancel_job`),
@@ -83,6 +86,36 @@ set MHS_SERIAL_PORT=COM6
 resource URI. `MHS_LIMITS_CONFIG` (unset by default - no limits enforced), if set, points
 at a JSON file of per-axis position/velocity/acceleration limits; see `limits.example.json`
 and the "per-axis limits" note above.
+
+## Manual bench work
+
+To call tools and read resources by hand, run the server under the
+[MCP Inspector](https://github.com/modelcontextprotocol/inspector), which needs Node.js:
+
+```
+npx @modelcontextprotocol/inspector .venv\Scripts\mhs2core.exe -e MHS_SERIAL_PORT=COM6
+```
+
+This opens a web UI that goes through the real server, so the claim on control,
+`run_gcode_program`'s confirmation step and `MHS_LIMITS_CONFIG` all still apply. That's
+the reason to use it rather than a script talking to the controller directly. For
+one-off calls without a browser, add `--cli` and a method:
+
+```
+npx @modelcontextprotocol/inspector --cli .venv\Scripts\mhs2core.exe -e MHS_SERIAL_PORT=COM6 --method resources/read --uri device://pico1/capabilities
+```
+
+Two details, both found by testing with Inspector 2.8.0:
+- The server command must come **right after** `--cli` (or first, for the web UI), before
+  `-e`. Otherwise the Inspector reports "No servers found in config file".
+- Use the `mhs2core` console script, not `python -m mhs2core.server`. The Inspector
+  takes the `-m` for itself, and the connection times out.
+
+The `mcp dev` command that ships with the `mcp` package doesn't work here. It imports
+`server.py` by file path, which breaks the package's relative imports.
+
+For raw firmware access below mhs2core, use a plain serial terminal on the port. That
+bypasses every mhs2core safeguard by design.
 
 ## Tests
 

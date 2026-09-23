@@ -13,7 +13,9 @@ manually, deliberately, not from an unattended script.
 """
 
 import asyncio
+import json
 import sys
+import time
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
@@ -30,6 +32,8 @@ async def main() -> int:
         args=["-m", "mhs2core.server"],
         env={"MHS_SERIAL_PORT": port, "MHS_DEVICE_ID": "pico1"},
     )
+
+    results = {}
 
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
@@ -50,10 +54,22 @@ async def main() -> int:
                 text = result.contents[0].text
                 print(f"{uri} -> {text[:200]}")
 
+            caps = json.loads((await session.read_resource("device://pico1/capabilities")).contents[0].text)
+            print("capabilities.description ->", caps.get("description"))
+            print("capabilities.reboot_supported ->", caps.get("reboot_supported"))
+            results["capabilities_description"] = (
+                isinstance(caps.get("description"), str) and caps["description"].startswith(f"{len(caps['axes'])}-axis grblHAL")
+            )
+            results["capabilities_reboot_flag"] = isinstance(caps.get("reboot_supported"), bool)
+            results["capabilities_safety"] = set(caps.get("safety", {})) == {
+                "homing_enabled", "hard_limits_enabled", "soft_limits_enabled", "mhs_limits_configured",
+            }
+
             state_result = await session.read_resource("device://pico1/state")
             if '"state": "Alarm"' in state_result.contents[0].text:
                 result = await session.call_tool("run_gcode_line", {"line": "$X"})
                 print("run_gcode_line($X) ->", result.content[0].text, "error" if result.isError else "ok")
+                results["unlock"] = not result.isError
             else:
                 print("not in Alarm, skipping $X")
 
@@ -61,19 +77,39 @@ async def main() -> int:
                 "move_axis", {"axis": "X", "target": 1.0, "mode": "relative", "feed_rate": 300}
             )
             print("move_axis(+1) ->", result.content[0].text, "error" if result.isError else "ok")
+            results["move_out"] = not result.isError
 
             result = await session.call_tool(
                 "move_axis", {"axis": "X", "target": -1.0, "mode": "relative", "feed_rate": 300}
             )
             print("move_axis(-1) ->", result.content[0].text, "error" if result.isError else "ok")
+            results["move_back"] = not result.isError
 
             result = await session.call_tool("send_realtime_command", {"cmd": "status"})
             print("send_realtime_command(status) ->", result.content[0].text)
+            results["realtime"] = not result.isError
 
-            result = await session.read_resource("device://pico1/state")
-            print("final state ->", result.contents[0].text)
+            # move_axis's `ok` means accepted, not finished (same as jog). Exiting while
+            # the Pico is still moving made the *next* script's server fail to start:
+            # its startup `$$` got error:8 ("$ command ... unless controller state is
+            # IDLE"). Found running smoke_test then native_autoreport_test back to back.
+            deadline = time.monotonic() + 10
+            state = None
+            while time.monotonic() < deadline:
+                state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
+                if state["state"] not in ("Run", "Jog", "Home"):
+                    break
+                await asyncio.sleep(0.05)
+            print("final state ->", state)
+            results["settled_idle"] = state is not None and state["state"] == "Idle"
 
-    return 0
+    # Used to always return 0, printing tool errors without failing on them - which made
+    # it unable to catch anything once it started gating CI via simulator_suite.sh.
+    for name, ok in results.items():
+        print(f"  {'ok' if ok else 'FAIL'}  {name}")
+    all_ok = all(results.values())
+    print("PASS" if all_ok else "FAIL")
+    return 0 if all_ok else 1
 
 
 if __name__ == "__main__":

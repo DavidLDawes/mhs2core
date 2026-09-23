@@ -92,6 +92,13 @@ Five files, one responsibility each:
   real protocol gap it ran into (the `async` port bit isn't on the wire at all) rather than
   silently omitting it. Match that pattern rather than quietly overclaiming a resource or
   tool does more than it does.
+- **`capabilities`'s `description` is generated, never hand-written.**
+  `_describe_machine()` builds it only from facts `get_capabilities()` also reports
+  (settings, `$I`, `MHS_LIMITS_CONFIG`), and says what is *off* as plainly as what is on
+  (no homing means coordinates aren't physically referenced). If you add a fact to it,
+  add the structured field too, and derive a setting's meaning from core/, not memory:
+  `$21`/`$22` are bitfields whose bit 0 is the enable bit, and `REBOOT` appears in `$I`'s
+  `NEWOPT` only when the driver sets `hal.reboot`.
 - **`run_gcode_program` enforces confirmation itself, via a plain argument, not MCP
   elicitation.** Over `MHS_CONFIRM_LINE_THRESHOLD` lines (default 20), a call without
   `confirm=True` returns a preview and runs nothing; a client needs to call again with
@@ -175,7 +182,17 @@ Five files, one responsibility each:
   `$PINS`/aux ports and real timing differ. For a change that touches hardware behavior,
   still run the relevant scripts on the Pico, and say so plainly if you can't, rather
   than claiming it works. If you add a hardware script, add it to the suite unless it
-  genuinely needs the board.
+  genuinely needs the board. Every script must **exit non-zero on failure**
+  (`smoke_test.py` once always returned 0, so it couldn't gate anything), must **leave
+  the machine Idle before exiting** (a `move_axis`/`jog` `ok` only means accepted - a
+  script that exits mid-move makes the next server's startup `$$` fail with `error:8`),
+  and should not trust a settings value it reads as its restore baseline if an earlier
+  failed run could have left it changed (see `PLAN.md` item 20).
+- For hand-driven bench work use the MCP Inspector on the `mhs2core` console script,
+  so every safeguard stays in force - exact command in README "Manual bench work". Not
+  `mcp dev` (it breaks the package's relative imports), and not a new CLI.
+- `*.sh` files are pinned to LF in `.gitattributes`: bash in Linux containers/CI can't run
+  a CRLF script, and `core.autocrlf=true` on Windows would otherwise rewrite them.
 - Settings numbers (`$n`) and status report field names are grblHAL's own external
   contract, not this project's - don't reinterpret them; grep `core/` for a setting's exact
   meaning before assuming what a `$n=value` does.
