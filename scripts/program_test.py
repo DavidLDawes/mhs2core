@@ -129,8 +129,11 @@ async def main() -> int:
             results["progress_notifications_received"] = len(progress_events) > 0
             print(f"progress notifications received: {len(progress_events)}")
 
+            # 41 lines - over MHS_CONFIRM_LINE_THRESHOLD, so confirm=True is required or
+            # run_gcode_program only returns a preview (no job_id). Missing this was a real
+            # stale-script bug, caught by running this script against grblHAL/Simulator.
             long_program = "\n".join(["G91"] + ["G4 P0.3", "G1 X0.01 F100", "G4 P0.3", "G1 X-0.01 F100"] * 10)
-            result = await session.call_tool("run_gcode_program", {"program": long_program})
+            result = await session.call_tool("run_gcode_program", {"program": long_program, "confirm": True})
             job_info2 = json.loads(result.content[0].text)
             await asyncio.sleep(0.3)
             cancel_result = await session.call_tool("cancel_job", {"job_id": job_info2["job_id"]})

@@ -196,14 +196,14 @@ class GrblLink:
         self._writer = None
         self._pending_lines = []
         self._fail_waiters(GrblLinkError("disconnected"))
-        # Only wake a send_command() that is actually waiting right now (the lock is
-        # held while one is in flight). A disconnect with no command in flight - e.g.
-        # reboot() itself, which doesn't go through send_command() - must NOT enqueue
-        # a sentinel here: with nothing to consume it immediately, it would sit in
-        # the queue and be wrongly handed to the next, unrelated send_command() as
-        # if *that* command had failed. Confirmed this bug on hardware: a command
-        # sent right after a reconnect picked up a stale sentinel from the reboot
-        # that preceded it.
+        # Only wake a send_command()/reboot() that is actually waiting right now (the
+        # lock is held while one is in flight). A disconnect with no command in flight
+        # - an unplug or reset while idle - must NOT enqueue a sentinel here: with
+        # nothing to consume it immediately, it would sit in the queue and be wrongly
+        # handed to the next, unrelated send_command() as if *that* command had
+        # failed. Confirmed this bug on hardware: a command sent right after a
+        # reconnect picked up a stale sentinel from the reboot that preceded it (back
+        # when reboot() didn't hold the lock).
         if self._cmd_lock.locked():
             self._reply_queue.put_nowait(([], _DISCONNECTED_REPLY))
         if self._on_connection_change is not None:
@@ -322,7 +322,7 @@ class GrblLink:
         """
         await self.send_command(f"$481={ms}")
 
-    async def reboot(self) -> None:
+    async def reboot(self, timeout: float = 10.0) -> None:
         """`$REBOOT`: a real hardware reboot via the driver's `hal.reboot()`.
 
         This is what makes a changed `$481` take effect (see set_auto_report_interval()
@@ -331,14 +331,44 @@ class GrblLink:
         comes back (see the class docstring); no need to discard and recreate it.
         Homing status and any unsaved state are lost, exactly as after a power cycle.
 
-        Deliberately does not go through send_command(): the port can vanish before
-        (or instead of) an `ok` ever arrives, and there is no reply worth waiting for
-        given the disconnect that follows either way.
+        Returns once the disconnect has actually been observed - not once reconnected;
+        wait on `connected` for that. Raises GrblCommandError if the controller answers
+        `error:N` instead of rebooting (a build without `hal.reboot`, e.g.
+        grblHAL/Simulator, replies `error:3`), or GrblLinkError if it neither refuses nor
+        disconnects within `timeout`.
+
+        Holds `_cmd_lock` for the whole wait, like send_command(), for two reasons: no
+        other line can interleave with a reboot, and any reply the controller does send
+        is consumed here rather than left in the reply queue. An earlier version wrote
+        `$REBOOT` without the lock and never read a reply, so a controller that answered
+        instead of dropping the port had that answer handed to the *next*, unrelated
+        command - the same bug class as the stale disconnect sentinel (see
+        `_mark_disconnected()`). Found by running scripts/native_autoreport_test.py
+        against grblHAL/Simulator. Holding the lock is also what makes
+        `_mark_disconnected()` enqueue the sentinel this method waits on.
         """
-        if self._writer is None:
+        if not self.connected or self._writer is None:
             raise GrblLinkError("not connected")
-        self._writer.write(b"$REBOOT\n")
-        try:
-            await self._writer.drain()
-        except Exception:
-            pass  # the port may already be gone by the time this flushes
+        loop = asyncio.get_running_loop()
+        async with self._cmd_lock:
+            self._writer.write(b"$REBOOT\n")
+            try:
+                await self._writer.drain()
+            except Exception:
+                pass  # the port may already be gone by the time this flushes
+            deadline = loop.time() + timeout
+            while True:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    raise GrblLinkError(
+                        f"controller neither refused nor disconnected within {timeout}s of $REBOOT"
+                    )
+                try:
+                    output, reply = await asyncio.wait_for(self._reply_queue.get(), remaining)
+                except asyncio.TimeoutError:
+                    continue
+                if reply == _DISCONNECTED_REPLY:
+                    return
+                if reply.startswith("error:"):
+                    raise GrblCommandError("$REBOOT", reply, output)
+                # "ok": acknowledged before resetting - keep waiting for the actual drop.

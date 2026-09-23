@@ -790,12 +790,25 @@ async def enable_native_auto_report(ms: int, ctx: Context) -> str:
     expect this call to take several seconds. Homing status and any unsaved state are
     lost, exactly as after a power cycle. Once applied, .../state subscribers get
     grblHAL's own push directly instead of this server polling `?` on their behalf.
+
+    If the controller refuses `$REBOOT` (a build without `hal.reboot` answers
+    `error:3`, e.g. grblHAL/Simulator), this raises instead of claiming success: `$481`
+    has been written but won't take effect until a real reboot or power cycle, and
+    this server keeps using whichever push path it was using before. An earlier
+    version reported "applied and reconnected" in that case, because it only checked
+    `connected` - which had never gone False - rather than waiting for the drop.
     """
     _control.require(ctx.request_context.session)
     app_ctx = ctx.request_context.lifespan_context
     link = app_ctx.link
     await link.set_auto_report_interval(ms)
-    await link.reboot()
+    try:
+        await link.reboot()  # returns only once the disconnect has actually been seen
+    except GrblCommandError as e:
+        raise RuntimeError(
+            f"$481={ms} was written, but the controller rejected $REBOOT ({e.reply}) - "
+            "it will only take effect after a real reboot or power cycle"
+        ) from e
     loop = asyncio.get_running_loop()
     deadline = loop.time() + 20
     while not link.connected and loop.time() < deadline:
