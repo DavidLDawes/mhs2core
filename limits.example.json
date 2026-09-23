@@ -1,0 +1,5 @@
+{
+  "X": {"min": 0, "max": 200, "max_velocity": 500, "max_acceleration": 10},
+  "Y": {"min": 0, "max": 200, "max_velocity": 500, "max_acceleration": 10},
+  "Z": {"min": 0, "max": 200, "max_velocity": 500, "max_acceleration": 10}
+}

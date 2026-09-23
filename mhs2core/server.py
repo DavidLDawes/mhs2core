@@ -36,13 +36,29 @@ here is free - it just starts relaying the controller's own pushes. Otherwise, t
 server falls back to polling `?` itself (`MHS_STATE_POLL_MS`, default 250) for as long
 as at least one client is subscribed, and delivers the same notification either way.
 Both paths feed through the identical GrblLink.on_status hook.
+
+## Per-axis limits (`MHS_LIMITS_CONFIG`)
+
+`MHS_LIMITS_CONFIG`, if set, points at a JSON file giving each axis a position range
+and velocity/acceleration ceiling (see `mhs2core/limits.py`) - enforced here, before
+anything reaches the controller, independent of grblHAL's own `$20`/`$130`-`$132`
+soft-limit machinery. `move_axis`/`jog` reject a target outside an axis's `[min, max]`
+outright (nothing is sent); a `feed_rate` above its `max_velocity` is clamped down to
+it instead. `set_setting` clamps a `$110`-`$117` (max rate) or `$120`-`$127`
+(acceleration) write the same way, which is what keeps a rapid (G0) move - which has
+no `F` word of its own to clamp - within the same ceiling: G0's actual rate comes from
+the max-rate setting, so bounding the setting bounds every rapid too. An axis absent
+from the config is unrestricted; `MHS_LIMITS_CONFIG` unset means no axis is
+restricted at all - a warning is logged at startup either way so that's never silent.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
+import re
 import secrets
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -52,6 +68,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
 from .grbl_link import GrblCommandError, GrblLink, GrblLinkError, GrblStatus, REALTIME_BYTES
+from .limits import LimitsConfig
 from .ownership import ControlRegistry
 from .parsing import (
     parse_alarm_catalog,
@@ -71,6 +88,7 @@ STATE_URI = f"device://{DEVICE_ID}/state"
 STATE_POLL_MS = int(os.environ.get("MHS_STATE_POLL_MS", "250"))
 CLAIM_TIMEOUT_S = float(os.environ.get("MHS_CLAIM_TIMEOUT_S", "300"))
 CONFIRM_LINE_THRESHOLD = int(os.environ.get("MHS_CONFIRM_LINE_THRESHOLD", "20"))
+LIMITS_CONFIG_PATH = os.environ.get("MHS_LIMITS_CONFIG")
 
 # Who may currently call the motion/reboot-commanding tools - see ownership.py.
 _control = ControlRegistry(timeout_s=CLAIM_TIMEOUT_S)
@@ -79,6 +97,16 @@ _control = ControlRegistry(timeout_s=CLAIM_TIMEOUT_S)
 # these N_AXIS actually has. See core/CLAUDE.md ("N_AXIS (3-8) and the A_AXIS...W_AXIS
 # symbols") and core/config.h.
 AXIS_LETTERS = ["X", "Y", "Z", "A", "B", "C", "U", "V"]
+
+# grblHAL's own per-axis setting numbering (core/config.h): $100+i steps-per-mm,
+# $110+i max rate, $120+i acceleration, $130+i max travel, for axis index i into
+# AXIS_LETTERS above. set_setting() uses these two to know which axis a max-rate or
+# acceleration write belongs to, so it can clamp it against MHS_LIMITS_CONFIG - see
+# this module's docstring ("Per-axis limits").
+MAX_RATE_SETTING_BASE = 110
+ACCELERATION_SETTING_BASE = 120
+
+_SETTING_WRITE_RE = re.compile(r"^\$(\d+)=(.*)$")
 
 # Sessions subscribed to each resource URI. Only STATE_URI ever has subscribers in this
 # slice. Module-level, like `mcp` itself below: over stdio there is exactly one client
@@ -92,6 +120,7 @@ _poll_task: asyncio.Task | None = None
 class AppContext:
     link: GrblLink
     hw_auto_report_active: bool = field(default=False)
+    limits: LimitsConfig = field(default_factory=lambda: LimitsConfig(axes={}))
 
 
 @dataclass
@@ -118,6 +147,19 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
             "MHS_SERIAL_PORT is not set - point it at the controller's USB serial "
             "port (e.g. COM6, /dev/ttyACM0) before starting mhs2core"
         )
+    if LIMITS_CONFIG_PATH:
+        with open(LIMITS_CONFIG_PATH) as f:
+            limits = LimitsConfig.from_dict(json.load(f))
+        logger.info(
+            "loaded axis limits from %s: %s", LIMITS_CONFIG_PATH, sorted(limits.axes)
+        )
+    else:
+        limits = LimitsConfig(axes={})
+        logger.warning(
+            "MHS_LIMITS_CONFIG is not set - no per-axis position/velocity/"
+            "acceleration limits are enforced; move_axis/jog/set_setting will "
+            "send whatever a caller asks for"
+        )
     link = GrblLink(
         port,
         on_status=_notify_state_subscribers,
@@ -125,7 +167,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     )
     await link.connect()
     interval = await link.get_auto_report_interval()
-    app_ctx = AppContext(link=link, hw_auto_report_active=interval > 0)
+    app_ctx = AppContext(link=link, hw_auto_report_active=interval > 0, limits=limits)
     if app_ctx.hw_auto_report_active:
         logger.info("$481=%d already set - using grblHAL's own auto-report push", interval)
     try:
@@ -220,7 +262,7 @@ def _maybe_stop_polling() -> None:
         _poll_task = None
 
 
-async def _run_job(job: Job, link: GrblLink, session, progress_token, request_id) -> None:
+async def _run_job(job: Job, link: GrblLink, limits: LimitsConfig, session, progress_token, request_id) -> None:
     """Stream a job's lines one at a time, in the background - run_gcode_program()
     starts this as a task and returns immediately rather than awaiting it (a real
     program can run for hours; an MCP tool call isn't meant to sit open that long).
@@ -232,12 +274,16 @@ async def _run_job(job: Job, link: GrblLink, session, progress_token, request_id
     completed, reaches the same client the same way. If the client's gone
     (disconnected, or never asked for progress - progress_token is None then), that
     only stops notifications; the job itself keeps streaming.
+
+    Each line goes through _clamp_setting_line() first - same MHS_LIMITS_CONFIG
+    ceiling run_gcode_line()/set_setting() enforce, so a $110-$117/$120-$127 write
+    inside a program can't bypass it either.
     """
     for line in job.lines:
         if job.state == "cancelled":
             return
         try:
-            await link.send_command(line)
+            await link.send_command(_clamp_setting_line(line, limits))
         except (GrblCommandError, GrblLinkError) as e:
             job.state = "failed"
             job.error = str(e)
@@ -277,6 +323,63 @@ async def _on_unsubscribe(uri: AnyUrl) -> None:
 
 def _link(ctx: Context) -> GrblLink:
     return ctx.request_context.lifespan_context.link
+
+
+def _limits(ctx: Context) -> LimitsConfig:
+    return ctx.request_context.lifespan_context.limits
+
+
+async def _resolve_relative_target(link: GrblLink, axis: str, distance: float) -> float:
+    """Current machine position for `axis`, plus `distance` - what a *relative*
+    move_axis()/jog() call needs to check against MHS_LIMITS_CONFIG before sending
+    anything: a relative move is against wherever the machine currently is, not a
+    cached position, so this always asks the controller fresh."""
+    status = await link.request_status()
+    index = AXIS_LETTERS.index(axis)
+    if status.machine_position is None or index >= len(status.machine_position):
+        raise ValueError(
+            f"no current position available for axis {axis!r}; cannot check a "
+            "relative move against configured limits"
+        )
+    return status.machine_position[index] + distance
+
+
+def _axis_for_setting(base: int, setting_id: int) -> str | None:
+    """Which axis letter a per-axis `$`-setting belongs to, given its numbering
+    base (MAX_RATE_SETTING_BASE or ACCELERATION_SETTING_BASE) - or None if
+    `setting_id` isn't one of those settings at all."""
+    index = setting_id - base
+    if 0 <= index < len(AXIS_LETTERS):
+        return AXIS_LETTERS[index]
+    return None
+
+
+def _clamp_setting_line(line: str, limits: LimitsConfig) -> str:
+    """If `line` is a `$<n>=<value>` write to a per-axis max-rate ($110-$117) or
+    acceleration ($120-$127) setting with a configured ceiling, return the line
+    with its value clamped down to that ceiling; otherwise return `line` unchanged.
+
+    Shared by every path that can put a raw line on the wire - run_gcode_line(),
+    run_gcode_program(), and set_setting() itself - so MHS_LIMITS_CONFIG's velocity/
+    acceleration ceiling can't be bypassed just by writing the setting as a plain
+    G-code-style line instead of going through set_setting()'s structured form.
+    """
+    m = _SETTING_WRITE_RE.match(line.strip())
+    if not m:
+        return line
+    setting_id, value = int(m.group(1)), m.group(2)
+    axis = _axis_for_setting(MAX_RATE_SETTING_BASE, setting_id)
+    clamp = limits.clamp_velocity
+    if axis is None:
+        axis = _axis_for_setting(ACCELERATION_SETTING_BASE, setting_id)
+        clamp = limits.clamp_acceleration
+    if axis is None or axis not in limits.axes:
+        return line  # not a per-axis rate/accel setting, or no ceiling configured for it
+    try:
+        clamped = clamp(axis, float(value))
+    except ValueError:
+        return line  # not a plain number - let the controller's own parser reject it
+    return f"${setting_id}={clamped}"
 
 
 def _check_device(device_id: str) -> None:
@@ -441,8 +544,23 @@ async def release_control(ctx: Context) -> str:
 
 @mcp.tool()
 async def run_gcode_line(line: str, ctx: Context) -> str:
-    """Send exactly one G-code or `$`-command line and wait for ok/error."""
+    """Send exactly one G-code or `$`-command line and wait for ok/error.
+
+    Unlike move_axis()/jog(), a raw line here is NOT checked against
+    MHS_LIMITS_CONFIG's per-axis [min, max] - doing that would mean parsing
+    arbitrary G-code (modal state, multi-axis words, arcs), out of scope for this
+    project. Velocity and acceleration stay bounded regardless of how a move is
+    sent, though: a `$110`-`$117`/`$120`-`$127` write is clamped to the configured
+    ceiling the same way set_setting() clamps it (this is exactly that write, just
+    spelled as a plain line instead of set_setting()'s structured form - the ceiling
+    can't be bypassed by choosing one tool over the other), and grblHAL's planner
+    itself caps every move - rapid or fed, however it was issued - at whatever those
+    settings currently say. Position is the one gap; a caller that needs enforced
+    position limits should prefer move_axis()/jog() for anything that could land
+    outside them.
+    """
     _control.require(ctx.request_context.session)
+    line = _clamp_setting_line(line, _limits(ctx))
     await _link(ctx).send_command(line)
     return "ok"
 
@@ -455,9 +573,17 @@ async def set_setting(setting_id: int, value: str, ctx: Context) -> str:
     for a caller that already has a setting id and value rather than a line to build.
     See device://{id}/settings for current values and .../settings/{n}/description
     for what a given setting means before writing it.
+
+    If `setting_id` is a per-axis max-rate (`$110`-`$117`) or acceleration
+    (`$120`-`$127`) setting with an entry in MHS_LIMITS_CONFIG, `value` is silently
+    clamped down to that axis's configured max_velocity/max_acceleration rather than
+    rejected - see this module's docstring ("Per-axis limits") for why: it's what
+    keeps a rapid (G0) move, which has no F word of its own for move_axis()/jog() to
+    clamp, within the same ceiling.
     """
     _control.require(ctx.request_context.session)
-    await _link(ctx).send_command(f"${setting_id}={value}")
+    line = _clamp_setting_line(f"${setting_id}={value}", _limits(ctx))
+    await _link(ctx).send_command(line)
     return "ok"
 
 
@@ -481,6 +607,13 @@ async def run_gcode_program(program: str, ctx: Context, confirm: bool = False) -
     regardless of what's calling this. MHS-PROPOSAL.md §4 uncertainty 3 asked whether
     MHS should enforce confirmation itself (defense in depth) or leave it to the
     calling agent - this is that decision, made concretely: MHS enforces it.
+
+    Lines stream through the same send_command() path as run_gcode_line(), so the
+    same MHS_LIMITS_CONFIG gap applies: position isn't checked line by line (that
+    would need parsing arbitrary G-code), but velocity/acceleration stay bounded -
+    each line is passed through the same $110-$117/$120-$127 clamp run_gcode_line()
+    and set_setting() use, so a $-setting write buried in a program can't bypass the
+    configured ceiling either.
     """
     _control.require(ctx.request_context.session)
     lines = [line for line in program.splitlines() if line.strip()]
@@ -503,7 +636,7 @@ async def run_gcode_program(program: str, ctx: Context, confirm: bool = False) -
     request_context = ctx.request_context
     progress_token = request_context.meta.progressToken if request_context.meta else None
     asyncio.create_task(
-        _run_job(job, _link(ctx), request_context.session, progress_token, ctx.request_id)
+        _run_job(job, _link(ctx), _limits(ctx), request_context.session, progress_token, ctx.request_id)
     )
     return {"job_id": job.id, "lines": len(lines), "status": "started"}
 
@@ -538,6 +671,13 @@ async def move_axis(
     A rapid (G0) move if `feed_rate` is omitted, otherwise a feed move (G1) at that
     rate. Sends G90/G91 first so the result doesn't depend on whatever distance mode
     was last left in.
+
+    The resulting position is checked against MHS_LIMITS_CONFIG before anything is
+    sent: outside the configured [min, max] for this axis, the move is rejected
+    outright (a relative move is resolved against a fresh status read first, since
+    it's relative to wherever the machine currently is). A `feed_rate` above the
+    configured max_velocity is clamped down to it rather than rejected. See this
+    module's docstring ("Per-axis limits").
     """
     _control.require(ctx.request_context.session)
     axis = axis.upper()
@@ -545,12 +685,17 @@ async def move_axis(
         raise ValueError(f"unknown axis {axis!r}; expected one of {AXIS_LETTERS}")
     if mode not in ("absolute", "relative"):
         raise ValueError('mode must be "absolute" or "relative"')
+    link = _link(ctx)
+    limits = _limits(ctx)
+    resulting_position = target if mode == "absolute" else await _resolve_relative_target(link, axis, target)
+    limits.check_position(axis, resulting_position)
     distance_mode = "G90" if mode == "absolute" else "G91"
     if feed_rate is None:
         line = f"{distance_mode} G0 {axis}{target}"
     else:
+        feed_rate = limits.clamp_velocity(axis, feed_rate)
         line = f"{distance_mode} G1 {axis}{target} F{feed_rate}"
-    await _link(ctx).send_command(line)
+    await link.send_command(line)
     return "ok"
 
 
@@ -585,12 +730,24 @@ async def jog(axis: str, distance: float, feed_rate: float, ctx: Context) -> str
     during alarm or jog state") if it arrives before the state transition back to
     Idle. Check device://{id}/state (or just wait) before issuing one of those right
     after a jog if the distance/feed rate might leave the move still in flight.
+
+    The resulting position is checked against MHS_LIMITS_CONFIG before anything is
+    sent (resolved against a fresh status read, since a jog distance is always
+    relative to wherever the machine currently is) - outside the configured
+    [min, max] for this axis, the jog is rejected outright. `feed_rate` above the
+    configured max_velocity is clamped down to it rather than rejected. See this
+    module's docstring ("Per-axis limits").
     """
     _control.require(ctx.request_context.session)
     axis = axis.upper()
     if axis not in AXIS_LETTERS:
         raise ValueError(f"unknown axis {axis!r}; expected one of {AXIS_LETTERS}")
-    await _link(ctx).send_command(f"$J=G91 {axis}{distance} F{feed_rate}")
+    link = _link(ctx)
+    limits = _limits(ctx)
+    resulting_position = await _resolve_relative_target(link, axis, distance)
+    limits.check_position(axis, resulting_position)
+    feed_rate = limits.clamp_velocity(axis, feed_rate)
+    await link.send_command(f"$J=G91 {axis}{distance} F{feed_rate}")
     return "ok"
 
 

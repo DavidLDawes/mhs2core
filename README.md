@@ -26,6 +26,15 @@ lines (default 20): called without `confirm=True` it returns a preview and runs 
 called again with `confirm=True` it actually streams the program. A deliberate choice
 over MCP elicitation - see `PLAN.md` item 15.
 
+`MHS_LIMITS_CONFIG`, if set, points at a JSON file giving each axis a position range and
+velocity/acceleration ceiling (see `limits.example.json`, `mhs2core/limits.py`) - checked
+before anything reaches the controller. `move_axis`/`jog` reject a target outside an
+axis's `[min, max]` outright; a `feed_rate` above its `max_velocity` is clamped down to it
+instead. `set_setting` clamps a `$110`-`$117`/`$120`-`$127` (max rate/acceleration) write
+the same way, which is what keeps a rapid (G0) move within the same ceiling too. An axis
+absent from the config is unrestricted; unset entirely, nothing is restricted - see
+`mhs2core/server.py`'s module docstring.
+
 `device://{id}/state` supports `resources/subscribe` — see `mhs2core/server.py`'s module
 docstring for how pushes are sourced (grblHAL's own `$481` auto-report if already turned on,
 this server's own polling fallback otherwise). The `enable_native_auto_report(ms)` tool turns
@@ -65,7 +74,9 @@ set MHS_SERIAL_PORT=COM6
 ```
 
 `MHS_DEVICE_ID` (default `pico1`) is the `{device_id}` this server answers to in every
-resource URI.
+resource URI. `MHS_LIMITS_CONFIG` (unset by default - no limits enforced), if set, points
+at a JSON file of per-axis position/velocity/acceleration limits; see `limits.example.json`
+and the "per-axis limits" note above.
 
 ## Tests
 
@@ -127,4 +138,15 @@ call with `confirm=True` runs it, and a short program needs no confirmation:
 
 ```
 .venv\Scripts\python scripts/confirm_test.py COM6
+```
+
+`scripts/limits_test.py` verifies `MHS_LIMITS_CONFIG` enforcement specifically - a
+temporary config restricting X - a rejected out-of-range `move_axis`/`jog` (position
+unchanged), an accepted in-range one with an over-ceiling `feed_rate` (clamped, not
+rejected, and the machine lands at the target), and `set_setting` clamping `$110`/`$120`
+writes above the configured ceiling (verified by reading the settings back, not just
+trusting "ok"):
+
+```
+.venv\Scripts\python scripts/limits_test.py COM6
 ```

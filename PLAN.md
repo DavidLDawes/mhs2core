@@ -6,8 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-22 (capabilities, alarms/errors, set_setting, jog,
-run_gcode_program/jobs, and the confirm-required safety model landed).
+Last updated 2026-09-22 (per-axis position/velocity/acceleration limits landed,
+unit-tested, and verified on hardware - see item 18).
 
 | # | Item | Status |
 |---|---|---|
@@ -28,6 +28,7 @@ run_gcode_program/jobs, and the confirm-required safety model landed).
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
 | 16 | Automated tests + CI | **mostly done** — `ownership.py`, `parsing.py`, `GrblStatus.parse()` unit-tested (44 tests) + GitHub Actions; `grbl_link.py`'s multiplexing logic still untested without hardware |
 | 17 | Packaging: console-script entry point | **done** |
+| 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -231,9 +232,59 @@ and leaves the machine exactly where it was (`machine_position` unchanged); the 
 call with `confirm=True` runs it to completion; a 7-line program (under threshold)
 needs no confirmation at all.
 
-## What's next
+### Per-axis limits (item 18)
 
-The one item left from the original review-driven roadmap:
+`mhs2core/limits.py`'s `LimitsConfig` (position `min`/`max`, `max_velocity`,
+`max_acceleration`, per axis, loaded from `MHS_LIMITS_CONFIG`) is wired into
+`move_axis`, `jog`, `set_setting`, `run_gcode_line`, and `run_gcode_program`:
+
+- `move_axis`/`jog` check the *resulting* position against the axis's `[min, max]`
+  before sending anything - a relative move is resolved against a fresh
+  `request_status()` read first, since it's relative to wherever the machine
+  currently is, not a cached position. Out of range: rejected outright
+  (`LimitExceeded`), nothing reaches the controller. `feed_rate` above the axis's
+  `max_velocity` is clamped down to it instead of rejected - matching how grblHAL's
+  own planner already treats an `F` word above `$110`-`$117`'s max rate.
+- A `$110`-`$117` (max rate) or `$120`-`$127` (acceleration) write - however it's
+  sent - is clamped to the configured ceiling by `_clamp_setting_line()`, one helper
+  shared by `set_setting`, `run_gcode_line`, and `run_gcode_program`'s per-line
+  streaming. This is what closes the gap for rapids (G0 has no `F` word of its own
+  to clamp - its actual rate comes from `$110`-`$117`) and keeps every tool's
+  ceiling identical instead of only some of them enforcing it.
+
+**A real bug was found verifying this on hardware, not just by reading the code**:
+the first version clamped `set_setting` only. `scripts/limits_test.py`'s first run
+passed every rejection/clamp check but failed restoring `$110`/`$120` afterward -
+tracing why showed `run_gcode_line("$110=9999")` had written the raw value straight
+through, unclamped, entirely bypassing the ceiling `set_setting` enforced for the
+exact same setting. Fixed by moving the clamp into `_clamp_setting_line()` and
+calling it from all three paths that can put a `$`-setting line on the wire, so the
+ceiling can't be bypassed just by choosing a different tool.
+
+Position (`[min, max]`) is still deliberately not checked line-by-line inside raw
+`run_gcode_line`/`run_gcode_program` G-code - that would need parsing arbitrary
+G-code (modal state, multi-axis words, arcs), out of scope for this project, said
+plainly in both tools' docstrings (the "scope honestly" pattern item 14 set). Both
+stay velocity/acceleration-bounded regardless, via the shared clamp above.
+
+`tests/test_limits.py` (17 tests, `LimitsConfig` itself) and `tests/test_server_limits.py`
+(9 tests, `_clamp_setting_line`/`_axis_for_setting` - added after the bug above, so a
+regression there fails in CI, not just on a bench run) cover this without hardware.
+`scripts/limits_test.py` verifies the real thing against the bench board: rejected
+out-of-range `move_axis`/`jog` with position provably unchanged, an accepted in-range
+one with an over-ceiling `feed_rate` that actually lands at the target, `set_setting`
+*and* `run_gcode_line` both clamping `$110`/`$120` (reading settings back rather than
+trusting "ok"), then a **second** session - started without `MHS_LIMITS_CONFIG` -
+restores `$110`/`$120` and X's position. That second session is required, not
+incidental: once a ceiling has clamped a setting down, nothing in the session
+enforcing that ceiling can write it back above that value, by design (see the
+script's own docstring) - restoring it needs a session that isn't enforcing it.
+
+```
+.venv\Scripts\python scripts/limits_test.py COM6
+```
+
+## What's next
 
 ### The remaining piece of item 16: `grbl_link.py`'s multiplexing logic
 
