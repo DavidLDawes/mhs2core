@@ -1,9 +1,11 @@
 name: tests
 
-# Unit tests only - tests/ mocks everything that touches hardware (ownership.py's
-# session bookkeeping, the pure parsers in parsing.py and GrblStatus.parse()). The
-# scripts/*.py hardware scripts need a real grblHAL controller on a serial port and
-# are run manually - see README.md and PLAN.md.
+# Unit tests only - tests/ mocks everything that touches hardware: ownership.py's
+# session bookkeeping, limits.py's LimitsConfig, the pure parsers in parsing.py and
+# GrblStatus.parse(), and grbl_link.py's own multiplexing/reconnect logic (against a
+# mocked serial transport - see tests/test_grbl_link_transport.py). The scripts/*.py
+# hardware scripts need a real grblHAL controller on a serial port and are run
+# manually - see README.md and PLAN.md.
 
 on:
   push:

@@ -290,12 +290,14 @@ ever shows up.
 **What's left, concretely** (see `PLAN.md` for the full, current list): everything in this
 proposal's original scope - the starting point, subscribe, ownership, the remaining
 resources/tools, and the safety model - is built and verified on hardware, plus the
-limits layer this proposal didn't originally ask for. The one remaining piece of unfinished
-*testing* (not missing functionality) is `grbl_link.py`'s own multiplexing logic (line
-replies vs. realtime bytes vs. status reports vs. a mid-command disconnect, arriving
-interleaved on one stream) - still not covered without a mocked serial transport, since
-`pytest`'s unit suite can't exercise a real port and hardware scripts only prove the happy
-path they're written to exercise. Everything else genuinely open is exactly what §4 already
+limits layer this proposal didn't originally ask for. The one piece of unfinished
+*testing* this section originally flagged (not missing functionality) - `grbl_link.py`'s
+own multiplexing logic (line replies vs. realtime bytes vs. status reports vs. a
+mid-command disconnect, arriving interleaved on one stream) - is now closed too:
+`tests/test_grbl_link_transport.py` drives the real `GrblLink` code against a mocked
+serial transport (only `serial_asyncio.open_serial_connection()` is faked), including a
+regression test for the stale-disconnect-sentinel bug that was previously only ever
+reproducible on real hardware. Everything genuinely still open is exactly what §4 already
 named as unresolved and not yet needed: multi-device/SSE-HTTP transport, a generalized
 cross-hardware capability schema, `jobs/{job_id}` as a true subscribed resource, and
 notification-cadence coalescing.
