@@ -633,3 +633,47 @@ async def test_startup_read_gives_up_with_a_clear_error_if_never_idle(linked):
         transport.feed("error:8")
     with pytest.raises(GrblLinkError, match="still not Idle"):
         await _read_auto_report_interval_when_idle(link, timeout=0.3)
+
+
+# ---------------------------------------- state: timeout vs. real disconnect
+
+
+@pytest.mark.asyncio
+async def test_state_reports_a_status_timeout_as_unresponsive_not_disconnected(linked):
+    """Regression test: a `?` with no reply on a live link used to come back as
+    "Disconnected", indistinguishable from a dropped connection (PLAN.md item 21)."""
+    from mhs2core.server import _read_state
+
+    link, _ = linked
+    state = await _read_state(link, timeout=0.05)
+    assert state["state"] == "Unresponsive"
+    assert "no status report" in state["error"]
+    assert link.connected is True
+
+
+@pytest.mark.asyncio
+async def test_state_reports_a_drop_during_the_request_as_disconnected(sequencer):
+    from mhs2core.server import _read_state
+
+    transport = FakeTransport()
+    sequencer.push(transport)
+    link = GrblLink("FAKE")
+    await link.connect()
+    task = asyncio.create_task(_read_state(link, timeout=1.0))
+    await asyncio.sleep(0)
+    transport.feed_eof()
+    assert (await task)["state"] == "Disconnected"
+    await link.close()
+
+
+@pytest.mark.asyncio
+async def test_state_passes_a_real_status_report_through(linked):
+    from mhs2core.server import _read_state
+
+    link, transport = linked
+    task = asyncio.create_task(_read_state(link))
+    await asyncio.sleep(0)
+    transport.feed("<Run|MPos:1.000,0.000,0.000|FS:200,0>")
+    state = await task
+    assert state["state"] == "Run"
+    assert state["machine_position"] == [1.0, 0.0, 0.0]

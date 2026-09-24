@@ -43,14 +43,18 @@ jobs:
       # Pinned deliberately: the Simulator tracks grblHAL core via a submodule, so an
       # unpinned checkout could change firmware behavior under us between runs. Bump
       # on purpose, and re-run scripts/simulator_suite.sh locally when you do.
-      # 91eda77 = 2026-09-23, core submodule d7aaee3.
-      SIMULATOR_REF: 91eda77f46b1fb14ede958678fb2ecef0adf014f
+      # Built from the DavidLDawes/Simulator fork, where simulator changes go (upstream
+      # is grblHAL/Simulator). f013eb2 = upstream 91eda77 (core d7aaee3) plus the fix for
+      # lost '?' status reports (non-atomic flag helpers - PLAN.md item 21); it is the
+      # head of fork PR DavidLDawes/Simulator#1. Once that merges, re-pin to the merge
+      # commit - a squash merge plus branch deletion would eventually drop f013eb2.
+      SIMULATOR_REF: f013eb2eb54e0c98a22b972f4a190e31e1582e7a
     steps:
       - uses: actions/checkout@v4
 
       - uses: actions/checkout@v4
         with:
-          repository: grblHAL/Simulator
+          repository: DavidLDawes/Simulator
           ref: ${{ env.SIMULATOR_REF }}
           submodules: recursive
           path: grblhal-simulator

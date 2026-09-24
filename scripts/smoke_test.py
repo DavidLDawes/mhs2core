@@ -93,12 +93,19 @@ async def main() -> int:
             # the Pico is still moving made the *next* script's server fail to start:
             # its startup `$$` got error:8 ("$ command ... unless controller state is
             # IDLE"). Found running smoke_test then native_autoreport_test back to back.
-            deadline = time.monotonic() + 10
-            state = None
+            # Settled = three non-moving reads in a row with the same position; a lone
+            # Idle right after `ok` can come before the move has even started.
+            deadline, streak, last, state = time.monotonic() + 10, 0, None, None
             while time.monotonic() < deadline:
                 state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
-                if state["state"] not in ("Run", "Jog", "Home"):
-                    break
+                key = (state["state"], tuple(state["machine_position"] or ()))
+                if state["state"] in ("Run", "Jog", "Home", "Unresponsive"):
+                    streak = 0
+                else:
+                    streak = streak + 1 if key == last else 1
+                    if streak >= 3:
+                        break
+                last = key
                 await asyncio.sleep(0.05)
             print("final state ->", state)
             results["settled_idle"] = state is not None and state["state"] == "Idle"
