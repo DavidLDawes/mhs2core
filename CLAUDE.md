@@ -25,11 +25,14 @@ Five files, one responsibility each:
   line commands (answered by `ok`/`error:N`), realtime command bytes (no reply of their
   own), and `<...>` status reports (arrive asynchronously, whether requested or pushed
   unprompted by the controller's own auto-report timer). Reconnects on its own if the
-  connection drops (see below). Knows nothing about MCP. `GrblStatus.parse()` is pure
-  and unit-tested directly (`tests/test_grbl_link.py`); the rest of `GrblLink` - the
-  multiplexing/reconnect logic itself - is unit-tested against a mocked serial
-  transport (`tests/test_grbl_link_transport.py`; only
-  `serial_asyncio.open_serial_connection()` is faked).
+  connection drops (see below). Knows nothing about MCP. Bytes move through a plain
+  pyserial port with a dedicated reader thread (`_open_transport()`), not
+  `pyserial-asyncio`, which polled on Windows and capped streaming at ~80 lines/s (see
+  below). `GrblStatus.parse()` is pure and unit-tested directly
+  (`tests/test_grbl_link.py`). The multiplexing/reconnect logic is unit-tested with
+  `_open_transport()` mocked (`tests/test_grbl_link_transport.py`), and the threaded
+  transport itself on pyserial's `loop://` and a fake port
+  (`tests/test_serial_transport.py`).
 - **`mhs2core/parsing.py`** - pure functions turning grblHAL's handful of response shapes
   (`[TAG:content]` bracket lines, `$n=value` settings dumps) into plain dicts. No I/O.
   Unit-tested (`tests/test_parsing.py`).
@@ -78,6 +81,16 @@ Five files, one responsibility each:
   way (see `PLAN.md`), and now a regression test too
   (`tests/test_grbl_link_transport.py::test_disconnect_with_nothing_in_flight_does_not_leave_a_stale_sentinel`) -
   no hardware needed to catch it coming back.
+- **Keep the transport thread-based; don't reintroduce a polling transport.**
+  `_open_transport()` gives the port to a reader thread that blocks in `read()` and hands
+  bytes to the loop with `call_soon_threadsafe`, so a command's reply is seen the moment
+  it arrives: 1.00 ms per line on the Pico, the hardware's own round trip. The
+  `pyserial-asyncio` transport it replaced polled on Windows, and the event loop's
+  ~15.6 ms timer made that 13.7 ms per line (PLAN.md items 22-23). Two details matter: an
+  empty `read()` is only the timeout, not end-of-stream; and the thread closes the port
+  itself when the stream ends, because on Windows a leaked handle keeps the COM port
+  claimed and the reconnect's reopen fails with "Access is denied". `scripts/stream_throughput.py`
+  measures whether a change keeps the planner fed.
 - **Anything that writes to the controller must consume its own reply.** The general
   form of the rule above: a line written outside `_cmd_lock`, or without reading its
   `ok`/`error:N`, leaves that reply for the *next* command. `reboot()` used to do exactly
@@ -155,21 +168,10 @@ Five files, one responsibility each:
 
 - **`capabilities`'s aux-port entries carry no capability bits**, including the `async`
   one - not a gap in this project, a gap in what `$PINS` puts on the wire at all (see above).
-- **Cosmetic log noise on disconnect.** `pyserial-asyncio`'s own internal polling logs a
-  `SerialException` traceback via asyncio's default exception handler at the moment a port
-  drops, on top of (not instead of) `GrblLink` handling the same drop cleanly. Harmless -
-  reconnection still proceeds correctly - but noisy; squelching it would need a custom
-  asyncio loop exception handler, not done yet.
 - **Single device, single session assumed.** `DEVICE_ID` is one fixed value from an
   environment variable; the `_subscribers` registry is written to support multiple sessions
   correctly (a set per URI) but stdio transport only ever has one client per server process
   in practice.
-- **Streaming is capped at ~60-100 lines/s on Windows.** `pyserial-asyncio` polls there,
-  and the event loop's ~15.6 ms timer rounds every line up to a tick, while the Pico
-  itself answers in 1 ms. Programs of very short segments (under ~0.08 mm at 500 mm/min)
-  run slower than written. Linux isn't affected. The proposed fix is a thread-based
-  Windows transport in `GrblLink`, not character-counting - see `PLAN.md` item 22, and
-  `scripts/stream_throughput.py` to measure.
 - **`_jobs` is never pruned.** Every `run_gcode_program()` job stays in memory for the life
   of the server process. Fine for a bench session; not for a long-lived deployment running
   many jobs over days.
@@ -181,8 +183,9 @@ Five files, one responsibility each:
 - `pytest -v` runs the unit suite (`tests/`) - no hardware needed, and this is what
   `.github/workflows/test.yml` runs on every push and PR. This includes
   `grbl_link.py`'s own multiplexing/reconnect logic (`tests/test_grbl_link_transport.py`,
-  against a mocked serial transport - only `serial_asyncio.open_serial_connection()` is
-  faked, everything downstream is the real code) - it does NOT need a real connection to
+  against a mocked serial transport - only `grbl_link._open_transport()` is faked,
+  everything downstream is the real code; the transport itself is tested in
+  `tests/test_serial_transport.py`) - it does NOT need a real connection to
   test that logic, only `scripts/*.py` below do, for confirming the real firmware's
   actual behavior rather than this project's own code.
 - `scripts/*.py` take a port argument: `COM6` for the Pico, or `socket://127.0.0.1:<port>`
