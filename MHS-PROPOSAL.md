@@ -210,6 +210,16 @@ proposal raised. Everything below marked **done** has been verified against the 
 grblHAL/RP2040 controller on the bench, not just read through — see `PLAN.md` for how, and
 `README.md`'s "Verifying against real hardware" section for the scripts that do it.
 
+**A second verification tier, not in the original proposal:** seven of those same hardware
+scripts also run in CI on every push, end to end, against
+[grblHAL/Simulator](https://github.com/grblHAL/Simulator). That's the real grblHAL core
+compiled for the host and reached over TCP, which `GrblLink` handles with no code change.
+CI builds the user's fork, `DavidLDawes/Simulator`, which carries a simulator fix upstream
+doesn't have yet. The first runs against it found several real bugs the bench runs had
+missed, including one inside the simulator itself (see `PLAN.md` items 19-21). It
+complements the bench rather than replacing it: reboot/reconnect, `$PINS`/aux ports and
+real timing still need the Pico.
+
 **§5's suggested starting point — all nine items done, verified on hardware.** `info`,
 `capabilities`, `settings`, `settings/{n}/description`, `state` (subscribed),
 `run_gcode_line`, `move_axis`, `home`, `send_realtime_command`, `emergency_stop`. Built in
@@ -227,6 +237,15 @@ outlives the call). Only `.../state` actually implements `resources/subscribe` i
 "live progress while connected" case this section cared about; the "resuming a disconnected
 client's view" case it also named is poll-only here, not pushed - a real, narrower-than-asked
 answer, not an oversight.
+
+Two resources grew past what this section described:
+- **`capabilities`** also describes *this* machine: per-axis controller ceilings and any
+  configured limits, whether homing and hard/soft limits are on, whether it can reboot on
+  request, and a plain-language `description` generated from exactly those facts. It is
+  never hand-written, so it can't go stale or overclaim. See `PLAN.md` item 20.
+- **`state`** distinguishes `"Disconnected"` (the link is down) from `"Unresponsive"` (the
+  link is up but no status report came back in time), which it originally conflated. See
+  `PLAN.md` item 21.
 
 **§2's tool table — the grblHAL-shaped half is done; the two device-class tools aren't, on
 purpose.** `move_axis`, `jog`, `home`, `run_gcode_line`, `run_gcode_program`, `set_setting`,
@@ -249,7 +268,12 @@ ever shows up.
 - **USB reliability** - done. `GrblLink` reconnects on its own with backoff after an unplug,
   a driver-triggered reset, or a deliberate `$REBOOT`, and surfaces the gap to `.../state`
   subscribers as a synthetic `"Disconnected"` state exactly as this section asked, rather
-  than hanging a pending call. See `PLAN.md` items 11-12.
+  than hanging a pending call. See `PLAN.md` items 11-12. Later hardening:
+  - `reboot()` now consumes its own reply, so a controller that answers `$REBOOT` instead
+    of dropping can't hand that reply to the next command (item 19);
+  - a slow or lost status reply reads `"Unresponsive"`, not `"Disconnected"`;
+  - the server now starts cleanly while the machine is still moving, where before it
+    failed on startup (item 21).
 - **Reachability** - not pursued, and still moot for the reason this section gave: MHS only
   ever speaks stdio to one local client. No SSE/HTTP transport was built; §4 uncertainty 5
   is unchanged from "not settled here."
@@ -266,7 +290,13 @@ ever shows up.
    risk option suggested: `capabilities` stayed grblHAL-shaped (axes from `$100`-`$107`, aux
    ports from `$PINS`, spindles from `$SPINDLESH`, coolant from `$I`'s `OPT` tag), not a
    speculative cross-hardware schema. Genuinely still open if non-grblHAL hardware ever needs
-   supporting.
+   supporting. A related decision was made deliberately in `PLAN.md` ("Device abstraction:
+   the seam, deliberately not built yet"): no driver/device abstraction yet. The Pico and
+   the simulator are the same device kind over two transports, and an interface designed
+   against one protocol would guess at a second one's shape. The same section lists what
+   `server.py` depends on today, and why a real abstraction would need two layers (a
+   transport and a device model), not one. It also lists the conditions that should reopen
+   the question.
 3. **Safety/authorization model** - resolved, and then extended beyond what this section
    asked. `run_gcode_program` enforces confirmation itself (a plain `confirm` argument, not
    elicitation) over `MHS_CONFIRM_LINE_THRESHOLD` lines - the "defense in depth" half of this
@@ -285,7 +315,8 @@ ever shows up.
    ever wanted.
 6. **Adopting an existing manifest standard (MTConnect, ROS)** - not pursued; `capabilities`
    stayed grblHAL-shaped rather than adopting an external schema, same as uncertainty 2. Still
-   open, same condition: only worth revisiting against hardware that isn't grblHAL-shaped.
+   open, same condition: only worth revisiting against hardware that isn't grblHAL-shaped,
+   and best folded into the device-abstraction decision above when that happens.
 
 **What's left, concretely** (see `PLAN.md` for the full, current list): everything in this
 proposal's original scope - the starting point, subscribe, ownership, the remaining
@@ -297,7 +328,8 @@ mid-command disconnect, arriving interleaved on one stream) - is now closed too:
 `tests/test_grbl_link_transport.py` drives the real `GrblLink` code against a mocked
 serial transport (only `serial_asyncio.open_serial_connection()` is faked), including a
 regression test for the stale-disconnect-sentinel bug that was previously only ever
-reproducible on real hardware. Everything genuinely still open is exactly what §4 already
-named as unresolved and not yet needed: multi-device/SSE-HTTP transport, a generalized
-cross-hardware capability schema, `jobs/{job_id}` as a true subscribed resource, and
-notification-cadence coalescing.
+reproducible on real hardware. Beyond that, the simulator CI tier above now runs the
+protocol-level hardware scripts on every push. Everything genuinely still open is exactly
+what §4 already named as unresolved and not yet needed: multi-device/SSE-HTTP transport, a
+generalized cross-hardware capability schema (with the device abstraction it implies),
+`jobs/{job_id}` as a true subscribed resource, and notification-cadence coalescing.
