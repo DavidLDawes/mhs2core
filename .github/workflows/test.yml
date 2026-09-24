@@ -44,11 +44,12 @@ jobs:
       # unpinned checkout could change firmware behavior under us between runs. Bump
       # on purpose, and re-run scripts/simulator_suite.sh locally when you do.
       # Built from the DavidLDawes/Simulator fork, where simulator changes go (upstream
-      # is grblHAL/Simulator). e3bb615 = the fork's master: upstream 91eda77 (core
-      # d7aaee3) plus two fixes - lost '?' status reports (non-atomic flag helpers,
-      # fork PR #1, PLAN.md item 21) and a startup segfault (printBlock() reading the
-      # planner from the wrong thread, fork PR #2, PLAN.md item 24).
-      SIMULATOR_REF: e3bb615baf5aa9ae5c352aab16ef78348d2026d5
+      # is grblHAL/Simulator). 3321177 = the fork's master: upstream 91eda77 (core
+      # d7aaee3) plus three fixes - lost '?' status reports (non-atomic flag helpers,
+      # fork PR #1, PLAN.md item 21), a startup segfault (printBlock() reading the
+      # planner from the wrong thread, fork PR #2) and a UART tx-enable race that could
+      # strand output (fork PR #3) - both PLAN.md item 24.
+      SIMULATOR_REF: 3321177f0a7640f35143a3c82e1c84ae5ef118fe
     steps:
       - uses: actions/checkout@v4
 
