@@ -6,9 +6,9 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-23 (the server now starts cleanly while the machine is still moving,
-`.../state` tells a slow reply apart from a dropped link, and a simulator bug that lost
-status reports is fixed in the user's fork - item 21).
+Last updated 2026-09-24 (programs can be read server-side from `MHS_PROGRAM_DIR`, and
+streaming throughput was measured: the ~100 lines/s ceiling is `pyserial-asyncio`'s polling
+on Windows, not the protocol - item 22).
 
 | # | Item | Status |
 |---|---|---|
@@ -27,12 +27,13 @@ status reports is fixed in the user's fork - item 21).
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
-| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (121 tests) + GitHub Actions |
+| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (131 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
 | 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now seven) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
+| 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -488,13 +489,55 @@ pointed at the fork PR's head commit (`f013eb2`). It now points at the fork's `m
 merge commit `a6337bf`. That was a true merge, and its tree is identical to `f013eb2`
 (same core submodule, `d7aaee3`), so the code CI builds is exactly what was tested.
 
+### Program files, and how fast streaming really is (item 22)
+
+**`run_gcode_program(file=...)`**: the server reads the program itself, so a large
+program never has to pass through the client (for an LLM client, its context). It's
+confined to `MHS_PROGRAM_DIR` and disabled when that's unset. Both paths are resolved
+(following symlinks) and the file must sit under the root, which rejects `..`, absolute
+paths elsewhere, and symlinks pointing out. Files over `MHS_PROGRAM_MAX_BYTES` (default
+10 MB) and non-text files are refused. The confinement matters because the tool is
+agent-driven: without it, it would be a way to read any file on the PC. Covered by 10
+unit tests (`tests/test_program_file.py`; the symlink case runs on Linux CI, since
+creating symlinks on Windows needs privileges), and end to end by `program_test.py`,
+which runs a file and checks a `../` escape is refused, on the Pico and the simulator.
+
+**Streaming throughput, measured before deciding anything** (`scripts/stream_throughput.py`,
+a measurement tool, not in the CI suite). It streams dense back-and-forth programs at the
+machine's max 500 mm/min through the real server, and samples the planner's free blocks
+(`Bf`) throughout. On the Pico:
+
+| Segment | Motion time per segment | Planner blocks queued (median) | Wall time vs. motion time |
+|---|---|---|---|
+| 0.1 mm | 12 ms | ~109 of 400 | 11.3 s vs 9.6 s: keeps up |
+| 0.02 mm | 2.4 ms | ~10 | 15.4 s vs 3.6 s: stream-bound |
+| 0.005 mm | 0.6 ms | ~0-5, often empty | 20.1 s vs 1.2 s: starved |
+
+The stream topped out at ~100 lines/s. **The cause is not the protocol.** A blocking
+pyserial round trip to the Pico is **1.00 ms** (~1,000 lines/s), while `GrblLink`'s is
+**15.8 ms**: on Windows, `pyserial-asyncio` 0.6 polls for reads and writes with
+`call_later(0.0005)`, which the event loop's ~15.6 ms timer resolution rounds up to a full
+tick per line. On Linux it uses `add_reader` (event-driven), so this is Windows-only and
+the Linux simulator tier can't see it.
+
+So grbl's character-counting protocol (keeping several lines in flight to fill the
+1024-byte RX buffer) is **not** the fix it looked like: it would cost the
+one-command-in-flight design, which has already prevented two bugs, to work around a
+transport problem. **Proposed, not done:** a Windows transport in `GrblLink` that reads on
+a dedicated thread (blocking reads handed to the loop with `call_soon_threadsafe`) instead
+of the polling `pyserial-asyncio` transport. That should bring per-line time near the 1 ms
+the hardware allows, enough to keep the planner fed for segments down to ~1 ms at this
+machine's speeds. It needs its own mocked-transport tests and a re-run of
+`stream_throughput.py` on the Pico to prove it.
+
 ## What's next
 
 Everything from the original review-driven roadmap (items 1-18) is now done, and items
-19-21 added the simulator CI tier, the machine description, and startup-while-moving.
-Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
+19-22 added the simulator CI tier, the machine description, startup-while-moving, and
+program files. Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
 simulator's lost status reports (fixed in the fork). CI builds the fork's merged
-`master` (`a6337bf`). Otherwise, nothing
+`master` (`a6337bf`). **Proposed next:** the Windows `GrblLink` transport from item 22,
+which is about 15x streaming throughput for dense programs. Otherwise, nothing
 open is a gap in what was planned;
 what's left is either genuinely new scope this project never committed to, or small
 hardening nobody's hit a concrete need for yet:

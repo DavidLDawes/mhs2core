@@ -139,6 +139,12 @@ Five files, one responsibility each:
   that needs position enforced. If you add a tool that computes a target position from user
   input, route it through `LimitsConfig.check_position()` the same way rather than leaving
   it unchecked.
+- **Tools are agent-driven, so host filesystem access is confined.** `run_gcode_program`'s
+  `file` argument only reads inside `MHS_PROGRAM_DIR`, via `_read_program_file()`. That
+  function resolves both paths (following symlinks), requires the result to be under
+  the root, and refuses otherwise; `file` is disabled when the variable is unset. If you
+  add anything else that reads or writes host files from a tool argument, route it
+  through the same kind of confinement - never a bare `open(user_supplied_path)`.
 - **Two-session contention can't be tested against real hardware.** stdio transport is one
   server process per client, so `scripts/ownership_test.py` can only prove the single-session
   path. The rejection path (a *different* session's gated call while the claim is held) is
@@ -158,6 +164,12 @@ Five files, one responsibility each:
   environment variable; the `_subscribers` registry is written to support multiple sessions
   correctly (a set per URI) but stdio transport only ever has one client per server process
   in practice.
+- **Streaming is capped at ~60-100 lines/s on Windows.** `pyserial-asyncio` polls there,
+  and the event loop's ~15.6 ms timer rounds every line up to a tick, while the Pico
+  itself answers in 1 ms. Programs of very short segments (under ~0.08 mm at 500 mm/min)
+  run slower than written. Linux isn't affected. The proposed fix is a thread-based
+  Windows transport in `GrblLink`, not character-counting - see `PLAN.md` item 22, and
+  `scripts/stream_throughput.py` to measure.
 - **`_jobs` is never pruned.** Every `run_gcode_program()` job stays in memory for the life
   of the server process. Fine for a bench session; not for a long-lived deployment running
   many jobs over days.

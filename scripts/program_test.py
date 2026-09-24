@@ -12,13 +12,19 @@ this transport ties raw notification delivery to it either, so message_handler d
 """
 
 import asyncio
+import shutil
 import sys
+import tempfile
 import time
+from pathlib import Path
+
 from pydantic import AnyUrl
 
 from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.types import ProgressNotification, ServerNotification
+
+FILE_PROGRAM_LINES = 4  # square.nc, written below
 
 
 async def wait_for_job(session: ClientSession, job_id: str, timeout: float) -> dict:
@@ -68,6 +74,15 @@ async def main() -> int:
         return 2
     port = sys.argv[1]
 
+    # A throwaway MHS_PROGRAM_DIR for run_gcode_program(file=), with a file just outside
+    # it that the server must refuse to read.
+    work = Path(tempfile.mkdtemp())
+    program_dir = work / "programs"
+    program_dir.mkdir()
+    file_program = ["G91", "G1 X0.01 F300", "G1 X-0.01 F300", "G90"]
+    (program_dir / "square.nc").write_text("\n".join(file_program) + "\n", encoding="utf-8")
+    (work / "outside.nc").write_text("G0 X100\n", encoding="utf-8")
+
     progress_events: list[tuple[float, float | None]] = []
 
     async def on_message(message) -> None:
@@ -78,7 +93,7 @@ async def main() -> int:
     params = StdioServerParameters(
         command=sys.executable,
         args=["-m", "mhs2core.server"],
-        env={"MHS_SERIAL_PORT": port, "MHS_DEVICE_ID": "pico1"},
+        env={"MHS_SERIAL_PORT": port, "MHS_DEVICE_ID": "pico1", "MHS_PROGRAM_DIR": str(program_dir)},
     )
 
     results = {}
@@ -137,6 +152,18 @@ async def main() -> int:
             print("completed job:", job)
             results["job_completed"] = job["state"] == "completed" and job["lines_sent"] == job["lines_total"]
             results["progress_notifications_received"] = len(progress_events) > 0
+
+            # run_gcode_program(file=): read server-side from MHS_PROGRAM_DIR.
+            result = await session.call_tool("run_gcode_program", {"file": "square.nc"})
+            file_info = json.loads(result.content[0].text)
+            print("run_gcode_program(file=square.nc) ->", file_info)
+            file_job = await wait_for_job(session, file_info["job_id"], 15)
+            results["file_job_completed"] = (
+                file_job["state"] == "completed" and file_job["lines_sent"] == FILE_PROGRAM_LINES
+            )
+            result = await session.call_tool("run_gcode_program", {"file": "../outside.nc"})
+            print("run_gcode_program(file=../outside.nc) ->", result.content[0].text)
+            results["file_escape_refused"] = result.isError and "outside MHS_PROGRAM_DIR" in result.content[0].text
             print(f"progress notifications received: {len(progress_events)}")
 
             # 41 lines - over MHS_CONFIRM_LINE_THRESHOLD, so confirm=True is required or
@@ -158,6 +185,7 @@ async def main() -> int:
             # Let any moves from the cancelled job finish before the process exits.
             await asyncio.sleep(2.0)
 
+    shutil.rmtree(work, ignore_errors=True)
     for name, ok in results.items():
         print(f"  {'ok' if ok else 'FAIL'}  {name}")
     all_ok = all(results.values())
