@@ -483,17 +483,18 @@ minutes idle, the same read had just worked in that session, and 5 immediate rer
 passed. Nothing in this change touches that path. Worth watching for: if it recurs, the
 first suspect is the USB CDC link after a long idle, not the protocol code.
 
-**Re-pin when the fork PR merges.** CI's `SIMULATOR_REF` points at the fork PR's head
-commit. If that PR is squash-merged and its branch deleted, the commit will eventually be
-garbage-collected, so re-pin to the merge commit on the fork's `master`.
+**Re-pinned after the fork PR merged (2026-09-24).** CI's `SIMULATOR_REF` first
+pointed at the fork PR's head commit (`f013eb2`). It now points at the fork's `master`
+merge commit `a6337bf`. That was a true merge, and its tree is identical to `f013eb2`
+(same core submodule, `d7aaee3`), so the code CI builds is exactly what was tested.
 
 ## What's next
 
 Everything from the original review-driven roadmap (items 1-18) is now done, and items
 19-21 added the simulator CI tier, the machine description, and startup-while-moving.
 Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
-simulator's lost status reports (fixed in the fork). One housekeeping step remains:
-**re-pin CI's `SIMULATOR_REF` once DavidLDawes/Simulator#1 merges.** Otherwise, nothing
+simulator's lost status reports (fixed in the fork). CI builds the fork's merged
+`master` (`a6337bf`). Otherwise, nothing
 open is a gap in what was planned;
 what's left is either genuinely new scope this project never committed to, or small
 hardening nobody's hit a concrete need for yet:
