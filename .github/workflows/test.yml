@@ -44,11 +44,10 @@ jobs:
       # unpinned checkout could change firmware behavior under us between runs. Bump
       # on purpose, and re-run scripts/simulator_suite.sh locally when you do.
       # Built from the DavidLDawes/Simulator fork, where simulator changes go (upstream
-      # is grblHAL/Simulator). f013eb2 = upstream 91eda77 (core d7aaee3) plus the fix for
-      # lost '?' status reports (non-atomic flag helpers - PLAN.md item 21); it is the
-      # head of fork PR DavidLDawes/Simulator#1. Once that merges, re-pin to the merge
-      # commit - a squash merge plus branch deletion would eventually drop f013eb2.
-      SIMULATOR_REF: f013eb2eb54e0c98a22b972f4a190e31e1582e7a
+      # is grblHAL/Simulator). a6337bf = the fork's master after merging
+      # DavidLDawes/Simulator#1: upstream 91eda77 (core d7aaee3) plus the fix for lost
+      # '?' status reports (non-atomic flag helpers - PLAN.md item 21).
+      SIMULATOR_REF: a6337bfc6d077c0003f7e9d03004ddf4a7bf3878
     steps:
       - uses: actions/checkout@v4
 
