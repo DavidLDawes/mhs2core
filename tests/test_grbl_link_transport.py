@@ -593,3 +593,43 @@ async def test_reboot_times_out_if_the_controller_neither_refuses_nor_drops(link
     await asyncio.sleep(0)
     transport.feed("ok")
     await task
+
+
+# ------------------------------------------------- server startup while not Idle
+
+
+@pytest.mark.asyncio
+async def test_startup_read_retries_while_the_controller_is_not_idle(linked):
+    """Regression test: server startup reads $481 with `$$`, which grblHAL rejects with
+    error:8 unless Idle. A server started mid-move used to fail to start at all
+    (found on the Pico, now also scripts/startup_while_moving_test.py)."""
+    from mhs2core.server import _read_auto_report_interval_when_idle
+
+    link, transport = linked
+    transport.feed("error:8")  # first attempt: still moving
+    transport.feed("$481=200")
+    transport.feed("ok")  # second attempt: Idle now
+    assert await _read_auto_report_interval_when_idle(link, timeout=5) == 200
+    assert transport.written == [b"$$\n", b"$$\n"]
+
+
+@pytest.mark.asyncio
+async def test_startup_read_raises_other_errors_immediately(linked):
+    from mhs2core.server import _read_auto_report_interval_when_idle
+
+    link, transport = linked
+    transport.feed("error:3")
+    with pytest.raises(GrblCommandError):
+        await _read_auto_report_interval_when_idle(link, timeout=5)
+    assert transport.written == [b"$$\n"]  # no retry
+
+
+@pytest.mark.asyncio
+async def test_startup_read_gives_up_with_a_clear_error_if_never_idle(linked):
+    from mhs2core.server import _read_auto_report_interval_when_idle
+
+    link, transport = linked
+    for _ in range(10):
+        transport.feed("error:8")
+    with pytest.raises(GrblLinkError, match="still not Idle"):
+        await _read_auto_report_interval_when_idle(link, timeout=0.3)

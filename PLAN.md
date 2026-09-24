@@ -6,9 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-23 (`capabilities` now describes the specific machine in plain
-language, and manual bench work goes through the MCP Inspector instead of a new CLI -
-item 20).
+Last updated 2026-09-23 (the server now starts cleanly while the machine is still moving -
+item 21 - and two follow-ups it surfaced are queued).
 
 | # | Item | Status |
 |---|---|---|
@@ -27,11 +26,12 @@ item 20).
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
-| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (115 tests) + GitHub Actions |
+| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (118 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
 | 19 | Simulator CI tier: six hardware scripts against grblHAL/Simulator on every push | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
-| 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator; one server-startup fragility found and **not yet fixed** - see below |
+| 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
+| 21 | Server starts cleanly while the machine is still moving (startup `$$` retries on `error:8`) | **done**, unit-tested + verified on hardware; two open follow-ups found (see below) |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -403,11 +403,10 @@ settings: a failed run can leave a bad baseline for the next one.
   need Idle, core/errors.c) and the server failed to start. It now waits for Idle
   before exiting. The simulator can't show this: at `-t 0` moves finish instantly.
 
-**Not fixed, open:** that second bug points at a real server fragility. `app_lifespan`
-reads `$481` with `$$` on startup, and if the machine is mid-motion for any reason (for
-example a client restarting the server while the planner buffer drains) the whole server
-fails to start. Small fix: retry that startup read while it gets `error:8`, for a bounded
-time.
+**Fixed in a follow-up (item 21):** that second bug pointed at a real server fragility.
+`app_lifespan` reads `$481` with `$$` on startup, so a server started while the machine
+was mid-motion (for example a client restarting it while the planner buffer drains)
+failed to start at all.
 
 **Manual bench work: no CLI.** The MCP Inspector (`npx @modelcontextprotocol/inspector`,
 web UI or `--cli`) goes through the real server with every safeguard in force. A
@@ -422,12 +421,49 @@ checkout had rewritten `scripts/simulator_suite.sh` with CRLF, which broke the D
 route the README recommends (bash exits 2 before running anything). CI was unaffected,
 since the repo stores LF.
 
+### Server starts while the machine is moving (item 21)
+
+`app_lifespan`'s startup `$481` read (`$$`) now goes through
+`_read_auto_report_interval_when_idle()`. It retries while the controller answers
+`error:8` (`$` commands need Idle), for up to `MHS_STARTUP_IDLE_WAIT_S` (default 30 s),
+then fails with a message saying why. Any other error is still raised immediately. It's
+covered by three mocked-transport tests (retries then succeeds, other errors don't retry,
+and it gives up clearly) and by a new hardware script, `scripts/startup_while_moving_test.py`.
+That script sends a ~3 s move over a raw connection, starts the server while the controller
+is in `Run`, then moves back.
+- **Pico, before the fix:** the server died on startup with `error:8`, reproducing the bug.
+- **Pico, after the fix:** passes 4 of 4 runs where the setup move ran. One earlier run's
+  setup move didn't happen (right after the pre-fix crash; the reply wasn't captured),
+  and the script flagged that as a failed precondition, not a false pass.
+
+**Two new findings, both open.** They came from trying to add that script to the
+simulator CI suite:
+- **`get_state()` reports a status *timeout* as `"Disconnected"`.** It catches every
+  `GrblLinkError` from `request_status()` the same way, so "no status report within 3s"
+  on a live link reads exactly like a dropped connection. That's misleading, against
+  this project's own "scope honestly" rule. It should report the two differently, for
+  example by raising on a timeout, or a distinct state.
+- **In real-time mode (`-t 1`), grblHAL/Simulator sometimes takes over 3 s to answer
+  `?`.** That was 4 of 14 runs of `startup_while_moving_test`, in Docker Desktop on this
+  PC, with no crash and no real disconnect. Too flaky to gate CI on, so the script
+  isn't in `simulator_suite.sh`'s default list yet. The cause isn't known yet: it could be
+  the simulator's one-byte-per-poll socket read under load, or CPU starvation in the
+  container. It may also explain the one unexplained `subscribe_test` failure seen during
+  item 20. Any fix on the simulator side goes in the user's fork,
+  `DavidLDawes/Simulator`.
+
+`simulator_suite.sh` now also reports when the simulator exits on its own before a script
+finishes, so a simulator crash can't be mistaken for a link drop. That check is how the
+simulator was ruled out as crashing here.
+
 ## What's next
 
 Everything from the original review-driven roadmap (items 1-18) is now done, and items
-19-20 added the simulator CI tier and the machine description. One concrete fix is
-queued: **retry the startup `$481` read while the controller answers `error:8`** (item
-20). Otherwise, nothing open is a gap in what was planned;
+19-21 added the simulator CI tier, the machine description, and startup-while-moving.
+Queued from item 21: **make `get_state()` stop reporting status timeouts as
+`"Disconnected"`**, and **find out why the Simulator is sometimes slow to answer `?` in
+real-time mode**, so `startup_while_moving_test` can join the CI suite. Otherwise, nothing
+open is a gap in what was planned;
 what's left is either genuinely new scope this project never committed to, or small
 hardening nobody's hit a concrete need for yet:
 

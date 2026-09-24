@@ -92,6 +92,7 @@ STATE_URI = f"device://{DEVICE_ID}/state"
 STATE_POLL_MS = int(os.environ.get("MHS_STATE_POLL_MS", "250"))
 CLAIM_TIMEOUT_S = float(os.environ.get("MHS_CLAIM_TIMEOUT_S", "300"))
 CONFIRM_LINE_THRESHOLD = int(os.environ.get("MHS_CONFIRM_LINE_THRESHOLD", "20"))
+STARTUP_IDLE_WAIT_S = float(os.environ.get("MHS_STARTUP_IDLE_WAIT_S", "30"))
 LIMITS_CONFIG_PATH = os.environ.get("MHS_LIMITS_CONFIG")
 
 # Who may currently call the motion/reboot-commanding tools - see ownership.py.
@@ -150,6 +151,36 @@ class Job:
 _jobs: dict[str, Job] = {}
 
 
+async def _read_auto_report_interval_when_idle(link: GrblLink, timeout: float) -> int:
+    """Startup's `$481` read, tolerating a controller that isn't Idle yet.
+
+    grblHAL rejects `$` commands with error:8 unless the controller is Idle
+    (core/errors.c), and a server can easily start while the machine is still moving -
+    a client restarting it while the planner buffer drains, or a previous script that
+    exited mid-move. This used to make the whole server fail to start; now it retries
+    for up to `timeout` seconds (MHS_STARTUP_IDLE_WAIT_S, default 30), then fails with a
+    message that says why. Any other error is raised immediately, as before.
+    """
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    logged = False
+    while True:
+        try:
+            return await link.get_auto_report_interval()
+        except GrblCommandError as e:
+            if e.reply != "error:8":
+                raise
+            if loop.time() >= deadline:
+                raise GrblLinkError(
+                    f"controller still not Idle after {timeout:g}s (startup `$$` kept "
+                    "getting error:8) - is a job running or the machine in feed hold?"
+                ) from e
+            if not logged:
+                logger.info("controller not Idle yet (error:8 on startup $$) - waiting for it")
+                logged = True
+            await asyncio.sleep(0.25)
+
+
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
     port = os.environ.get("MHS_SERIAL_PORT")
@@ -177,7 +208,7 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         on_connection_change=_on_connection_change,
     )
     await link.connect()
-    interval = await link.get_auto_report_interval()
+    interval = await _read_auto_report_interval_when_idle(link, STARTUP_IDLE_WAIT_S)
     app_ctx = AppContext(link=link, hw_auto_report_active=interval > 0, limits=limits)
     if app_ctx.hw_auto_report_active:
         logger.info("$481=%d already set - using grblHAL's own auto-report push", interval)

@@ -14,9 +14,13 @@
 #     previous one's port is still in use - which otherwise fails silently, leaving
 #     the next script talking to a stale simulator.
 # `-n` is required: without it every response line gets a '#' prefix and GrblLink
-# never sees its `ok`. `-t 0` runs as fast as possible - except program_test, which
-# runs in real time (`-t 1`): its cancel_job check needs a dwell-padded job to still
-# be running when the cancel arrives, and at `-t 0` the dwells take no time at all.
+# never sees its `ok`. `-t 0` runs as fast as possible - except the scripts that need
+# motion to take real time, which run at `-t 1`: program_test (its cancel_job check
+# needs a dwell-padded job still running when the cancel arrives) and
+# startup_while_moving_test (needs the controller still in Run when the server starts).
+# startup_while_moving_test is NOT in the default list yet: in real-time mode the
+# Simulator sometimes takes over 3 s to answer `?` (4 of 14 runs), which fails it
+# intermittently - see PLAN.md item 21. Run it by name to try it.
 #
 # Not covered here, still Pico-only: reconnect_test.py and native_autoreport_test.py
 # (the simulator has no hal.reboot - $REBOOT answers error:3 and never drops the
@@ -53,6 +57,13 @@ start_sim() {
 }
 
 stop_sim() {
+    # If the simulator already exited on its own, say so and how - a mid-run crash
+    # otherwise just looks like our link seeing "Disconnected".
+    if ! kill -0 "$SIM_PID" 2>/dev/null; then
+        wait "$SIM_PID" 2>/dev/null
+        echo "NOTE: simulator had already exited on its own (exit code $?) before the script finished"
+        return
+    fi
     kill -9 "$SIM_PID" 2>/dev/null
     wait "$SIM_PID" 2>/dev/null
 }
@@ -87,7 +98,7 @@ fi
 for name in "${SCRIPTS[@]}"; do
     PORT=$((PORT + 1))
     TIME_FACTOR=0
-    [ "$name" = "program_test" ] && TIME_FACTOR=1
+    case "$name" in program_test|startup_while_moving_test) TIME_FACTOR=1 ;; esac
     WORK="$(mktemp -d)"
     cp "$SEED/EEPROM.DAT" "$WORK/EEPROM.DAT"
     ready=0
