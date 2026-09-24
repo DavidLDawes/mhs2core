@@ -63,6 +63,7 @@ import logging
 import os
 import re
 import secrets
+from pathlib import Path
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
@@ -93,6 +94,8 @@ STATE_POLL_MS = int(os.environ.get("MHS_STATE_POLL_MS", "250"))
 CLAIM_TIMEOUT_S = float(os.environ.get("MHS_CLAIM_TIMEOUT_S", "300"))
 CONFIRM_LINE_THRESHOLD = int(os.environ.get("MHS_CONFIRM_LINE_THRESHOLD", "20"))
 STARTUP_IDLE_WAIT_S = float(os.environ.get("MHS_STARTUP_IDLE_WAIT_S", "30"))
+PROGRAM_DIR = os.environ.get("MHS_PROGRAM_DIR")  # unset: run_gcode_program(file=) disabled
+PROGRAM_MAX_BYTES = int(os.environ.get("MHS_PROGRAM_MAX_BYTES", str(10 * 1024 * 1024)))
 LIMITS_CONFIG_PATH = os.environ.get("MHS_LIMITS_CONFIG")
 
 # Who may currently call the motion/reboot-commanding tools - see ownership.py.
@@ -788,9 +791,21 @@ async def set_setting(setting_id: int, value: str, ctx: Context) -> str:
 
 
 @mcp.tool()
-async def run_gcode_program(program: str, ctx: Context, confirm: bool = False) -> dict:
+async def run_gcode_program(
+    ctx: Context,
+    program: str | None = None,
+    file: str | None = None,
+    confirm: bool = False,
+) -> dict:
     """Stream a whole G-code program, one line at a time. Returns immediately with a
     job handle - does NOT wait for the program to finish (it can run for hours).
+
+    Give exactly one of `program` (the text, one block per line) or `file` (a file
+    name the server reads itself, so a large program never has to pass through the
+    client). `file` is resolved inside MHS_PROGRAM_DIR only - anything that resolves
+    outside it (`..`, an absolute path elsewhere, a symlink out) is refused - and is
+    disabled entirely unless MHS_PROGRAM_DIR is set. Files over MHS_PROGRAM_MAX_BYTES
+    (default 10 MB) are refused.
 
     Track progress with device://{id}/jobs/{job_id} (poll it), or pass a
     `progressToken` on this call for live `notifications/progress` pushes while
@@ -816,12 +831,17 @@ async def run_gcode_program(program: str, ctx: Context, confirm: bool = False) -
     configured ceiling either.
     """
     _control.require(ctx.request_context.session)
+    if (program is None) == (file is None):
+        raise ValueError("give exactly one of `program` (text) or `file` (a name in MHS_PROGRAM_DIR)")
+    if file is not None:
+        program = _read_program_file(file, PROGRAM_DIR, PROGRAM_MAX_BYTES)
     lines = [line for line in program.splitlines() if line.strip()]
     if not lines:
         raise ValueError("program has no non-blank lines")
     if len(lines) > CONFIRM_LINE_THRESHOLD and not confirm:
         return {
             "status": "confirmation_required",
+            "file": file,
             "lines": len(lines),
             "preview_head": lines[:3],
             "preview_tail": lines[-3:] if len(lines) > 6 else [],
@@ -838,7 +858,35 @@ async def run_gcode_program(program: str, ctx: Context, confirm: bool = False) -
     asyncio.create_task(
         _run_job(job, _link(ctx), _limits(ctx), request_context.session, progress_token, ctx.request_id)
     )
-    return {"job_id": job.id, "lines": len(lines), "status": "started"}
+    return {"job_id": job.id, "file": file, "lines": len(lines), "status": "started"}
+
+
+def _read_program_file(name: str, root: str | None, max_bytes: int) -> str:
+    """run_gcode_program(file=...)'s read, confined to `root` (MHS_PROGRAM_DIR).
+
+    The tool is driven by an agent, so without the confinement it would be a way to
+    read any file on this PC. Resolving both paths (following symlinks) and requiring
+    the result to sit under the root rejects `..`, absolute paths elsewhere, and
+    symlinks that point out. Refuses rather than truncates an oversized file.
+    """
+    if not root:
+        raise ValueError("file= is disabled - set MHS_PROGRAM_DIR to the directory programs may be read from")
+    base = Path(root).resolve(strict=True)
+    try:
+        path = (base / name).resolve(strict=True)
+    except FileNotFoundError:
+        raise ValueError(f"no such program file {name!r} in MHS_PROGRAM_DIR") from None
+    if not path.is_relative_to(base):
+        raise ValueError(f"{name!r} resolves outside MHS_PROGRAM_DIR - refused")
+    if not path.is_file():
+        raise ValueError(f"{name!r} is not a regular file")
+    size = path.stat().st_size
+    if size > max_bytes:
+        raise ValueError(f"{name!r} is {size} bytes, over MHS_PROGRAM_MAX_BYTES ({max_bytes})")
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ValueError(f"{name!r} is not UTF-8/ASCII text - not a G-code file?") from None
 
 
 @mcp.tool()

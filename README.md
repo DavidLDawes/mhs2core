@@ -29,7 +29,10 @@ See `mhs2core/ownership.py`.
 `run_gcode_program` needs confirming first if it's over `MHS_CONFIRM_LINE_THRESHOLD`
 lines (default 20): called without `confirm=True` it returns a preview and runs nothing;
 called again with `confirm=True` it actually streams the program. A deliberate choice
-over MCP elicitation - see `PLAN.md` item 15.
+over MCP elicitation - see `PLAN.md` item 15. It takes either the program's text
+(`program`) or a file name the server reads itself (`file`), so a large program doesn't
+have to pass through the client. `file` only works inside `MHS_PROGRAM_DIR` (below) and
+is refused anywhere else.
 
 `MHS_LIMITS_CONFIG`, if set, points at a JSON file giving each axis a position range and
 velocity/acceleration ceiling (see `limits.example.json`, `mhs2core/limits.py`) - checked
@@ -88,6 +91,12 @@ at a JSON file of per-axis position/velocity/acceleration limits; see `limits.ex
 and the "per-axis limits" note above. If the controller is still moving when the server
 starts, startup waits up to `MHS_STARTUP_IDLE_WAIT_S` (default 30) seconds for it to go
 Idle, instead of failing.
+
+`MHS_PROGRAM_DIR` (unset by default, which disables the option) is the one directory
+`run_gcode_program(file=...)` may read from. File names are resolved inside it, and
+anything that resolves outside it (`..`, an absolute path elsewhere, a symlink pointing
+out) is refused, so an agent can't use the tool to read other files on the PC.
+`MHS_PROGRAM_MAX_BYTES` (default 10 MB) caps the file size.
 
 ## Manual bench work
 
