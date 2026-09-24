@@ -643,8 +643,8 @@ before `prev` was linked and dereference uninitialized heap. Dropping our `-b /d
 flag would not have avoided it: that flag only gates the call while a client is
 connected.
 
-**Fix, in the user's fork** (`DavidLDawes/Simulator#2`, merged as `e3bb615`, which CI
-now builds): the call moves into `sim_process_realtime()`, the
+**Fix, in the user's fork** (`DavidLDawes/Simulator#2`, merged as `e3bb615`; CI now
+builds `3321177`, which includes it): the call moves into `sim_process_realtime()`, the
 `grbl.on_execute_realtime` hook that already runs on the grbl thread each main-loop
 pass. The planner is then only read by the thread that mutates it. **Proven:**
 - **Launch hammer:** 400 launches segfaulted **11** times before the fix, **0** after.
@@ -654,18 +654,25 @@ pass. The planner is then only read by the thread that mutates it. **Proven:**
 - A soft-reset hammer (12,700 ctrl-X resets) didn't crash even the old build. Startup
   was the window, not resets.
 
-**Found along the way, not fixed:**
-- **A grblHAL core bug:** AddressSanitizer flags `settings_write_build_info()`
-  (`settings.c:2806`), which copies `sizeof(stored_line_t)` bytes from `BUILD_INFO`, a
+**Found along the way, then also fixed:**
+- **A grblHAL core bug:** AddressSanitizer flagged `settings_write_build_info()`
+  (`settings.c:2806`), which copied `sizeof(stored_line_t)` bytes from `BUILD_INFO`, a
   string literal that can be one byte - a global-buffer-overflow read on every first
-  boot. It's harmless on the Pico (it stores adjacent flash as build info). The same
-  code is in `play/core`; a small fix belongs in the user's core fork.
-- **A real simulator race that could stall, not crash:** ThreadSanitizer reports
-  hundreds of cross-thread accesses, mostly in the simulated UART and stepper buffers.
-  Most are single-producer/single-consumer designs with fences, likely TSan false
-  positives. One is real: `uart_interrupt_handler()` can clear `uart.tx_irq_enable`
-  just after `serialPutC()` set it, leaving transmit disabled with bytes pending until
-  the next write.
+  boot. It's harmless on the Pico (it stores adjacent flash as build info).
+  **Fixed in the user's core fork** (`DavidLDawes/core#17`, merged): the string is
+  copied into a zeroed `stored_line_t` before the write. Verified with AddressSanitizer
+  in the simulator: 0 reports on a first boot, and `$I=` round-trips unchanged. **Not
+  yet on the Pico**, which needs a firmware rebuild and reflash from that fork.
+- **A simulator race that could stall, not crash:** ThreadSanitizer reports hundreds of
+  cross-thread accesses, mostly in the simulated UART and stepper buffers. Most are
+  single-producer/single-consumer designs with fences, likely TSan false positives. One
+  is real: `uart_interrupt_handler()` could clear `uart.tx_irq_enable` just after
+  `serialPutC()` set it, leaving transmit disabled with a byte pending until the next
+  write. **Fixed in the fork** (`DavidLDawes/Simulator#3`, merged as `3321177`, which CI
+  now builds): matching `seq_cst` fences, and a recheck of `head` after clearing the
+  enable. This one is **defensive**. The stall was never observed before or after the
+  fix (40,000 round trips and 4,000 `$$` dumps each), since the window is a few
+  instructions wide. No latency change, and the suite passes 7/7 x3.
 
 **Lessons for anything that drives the simulator:** plain `timeout` can't stop it, since
 it ignores SIGTERM; use `timeout -s KILL`, and end stdin-mode input with `^F` (0x06)
@@ -678,7 +685,7 @@ Everything from the original review-driven roadmap (items 1-18) is now done, and
 19-22 added the simulator CI tier, the machine description, startup-while-moving, and
 program files. Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
 simulator's lost status reports (fixed in the fork). CI builds the fork's merged
-`master` (`e3bb615`), which also fixes the startup segfault (item 24). Item 23 replaced the transport, making streaming about 13x faster
+`master` (`3321177`), which also fixes the startup segfault and a UART race (item 24). Item 23 replaced the transport, making streaming about 13x faster
 on Windows and matching the hardware's 1 ms round trip, verified on hardware down to a
 physical USB unplug. Otherwise, nothing
 open is a gap in what was planned;
