@@ -6,8 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-24 (a thread-based serial transport replaced `pyserial-asyncio`:
-1.00 ms per line on the Pico, the hardware's own round trip, instead of 13.7 ms - item 23).
+Last updated 2026-09-24 (the simulator's occasional segfault is found and fixed in the user's
+fork, and CI builds the fix - item 24).
 
 | # | Item | Status |
 |---|---|---|
@@ -34,6 +34,7 @@ Last updated 2026-09-24 (a thread-based serial transport replaced `pyserial-asyn
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
 | 23 | Thread-based serial transport replacing `pyserial-asyncio` | **done**, unit-tested + verified on hardware (including a physical USB unplug) and the simulator |
+| 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -620,13 +621,56 @@ aren't planned at all, so they can't measure motion blocks either.
   there is one (`limits_test`, `program_test`, `smoke_test`, `startup_while_moving_test`),
   and the wait timeouts are raised (10 s to 30 s) for slow runners. Stress-tested with
   the simulator on one CPU, then 4 CPUs; all four scripts pass on the Pico.
-- **Open: grblHAL/Simulator occasionally segfaults** (exit code 139). It was seen once
-  in ~62 single-CPU `limits_test` runs, and once at 4 CPUs in 4 full-suite runs (in
-  `ownership_test`). The runner's early-exit note flags it, so it can't be mistaken for
-  a link problem. This is a simulator bug, not mhs2core's, and it will make CI flaky
-  until it's fixed; any fix goes in the `DavidLDawes/Simulator` fork. A likely area to
-  look first is thread-shared state between its hardware and grbl threads, the same
-  class of bug as the atomics fix. Not investigated yet.
+- **grblHAL/Simulator occasionally segfaulted** (exit code 139): once in ~62 single-CPU
+  `limits_test` runs, and once at 4 CPUs in 4 full-suite runs. **Found and fixed in
+  item 24.**
+
+### Simulator startup segfault (item 24)
+
+**How it was found.** The crash didn't reproduce under gdb (120 script runs) or
+AddressSanitizer (120 more); both change thread timing. But the containers' crash
+handler is WSL's (`|/wsl-capture-crash`), which had **saved seven real crash dumps** to
+`%LOCALAPPDATA%\Temp\wsl-crashes`. gdb against the exact binaries gave the same stack
+every time, in both the fork's build and upstream's: `sim_loop` -> `printBlock` ->
+`plan_get_recent_block`, on the simulator thread.
+
+**Cause.** The simulator's block logger, `printBlock()`, reads grblHAL's planner through
+`plan_get_recent_block()` (`block_buffer.head->prev`), but it was called from
+`grbl_per_byte()` on the **simulator** thread. That call is unconditional whenever no
+client is connected, which includes startup. Meanwhile `plan_reset()` on the grbl
+thread `malloc()`s the block ring and relinks it. The simulator thread could read `head`
+before `prev` was linked and dereference uninitialized heap. Dropping our `-b /dev/null`
+flag would not have avoided it: that flag only gates the call while a client is
+connected.
+
+**Fix, in the user's fork** (`DavidLDawes/Simulator#2`, merged as `e3bb615`, which CI
+now builds): the call moves into `sim_process_realtime()`, the
+`grbl.on_execute_realtime` hook that already runs on the grbl thread each main-loop
+pass. The planner is then only read by the thread that mutates it. **Proven:**
+- **Launch hammer:** 400 launches segfaulted **11** times before the fix, **0** after.
+- **Block output unchanged:** tested over the socket (`-b file`) and in stdin mode
+  (stdout).
+- **The mhs2core suite passes 7/7, three times.**
+- A soft-reset hammer (12,700 ctrl-X resets) didn't crash even the old build. Startup
+  was the window, not resets.
+
+**Found along the way, not fixed:**
+- **A grblHAL core bug:** AddressSanitizer flags `settings_write_build_info()`
+  (`settings.c:2806`), which copies `sizeof(stored_line_t)` bytes from `BUILD_INFO`, a
+  string literal that can be one byte - a global-buffer-overflow read on every first
+  boot. It's harmless on the Pico (it stores adjacent flash as build info). The same
+  code is in `play/core`; a small fix belongs in the user's core fork.
+- **A real simulator race that could stall, not crash:** ThreadSanitizer reports
+  hundreds of cross-thread accesses, mostly in the simulated UART and stepper buffers.
+  Most are single-producer/single-consumer designs with fences, likely TSan false
+  positives. One is real: `uart_interrupt_handler()` can clear `uart.tx_irq_enable`
+  just after `serialPutC()` set it, leaving transmit disabled with bytes pending until
+  the next write.
+
+**Lessons for anything that drives the simulator:** plain `timeout` can't stop it, since
+it ignores SIGTERM; use `timeout -s KILL`, and end stdin-mode input with `^F` (0x06)
+for a clean exit. A verification container hung for 24 minutes on exactly this before
+being killed.
 
 ## What's next
 
@@ -634,7 +678,7 @@ Everything from the original review-driven roadmap (items 1-18) is now done, and
 19-22 added the simulator CI tier, the machine description, startup-while-moving, and
 program files. Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
 simulator's lost status reports (fixed in the fork). CI builds the fork's merged
-`master` (`a6337bf`). Item 23 replaced the transport, making streaming about 13x faster
+`master` (`e3bb615`), which also fixes the startup segfault (item 24). Item 23 replaced the transport, making streaming about 13x faster
 on Windows and matching the hardware's 1 ms round trip, verified on hardware down to a
 physical USB unplug. Otherwise, nothing
 open is a gap in what was planned;

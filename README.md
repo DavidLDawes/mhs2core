@@ -222,8 +222,9 @@ into a host program and can serve it over TCP. Every script above accepts a
 the seven that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
 `program`, `confirm`, `limits`, `startup_while_moving`) against it. Each script gets its own
 fresh simulator. CI runs this on every push and PR against a pinned commit of the
-[DavidLDawes/Simulator](https://github.com/DavidLDawes/Simulator) fork, which carries a fix
-upstream doesn't have yet (see `.github/workflows/test.yml` and `PLAN.md` item 21). To run
+[DavidLDawes/Simulator](https://github.com/DavidLDawes/Simulator) fork, which carries two
+fixes upstream doesn't have yet: lost status replies, and a startup segfault (see
+`.github/workflows/test.yml` and `PLAN.md` items 21 and 24). To run
 it yourself on Linux/macOS, or in Docker on Windows:
 
 ```
