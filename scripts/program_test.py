@@ -12,6 +12,7 @@ this transport ties raw notification delivery to it either, so message_handler d
 """
 
 import asyncio
+import json
 import shutil
 import sys
 import tempfile
@@ -40,7 +41,7 @@ async def wait_for_job(session: ClientSession, job_id: str, timeout: float) -> d
     raise TimeoutError(f"job {job_id} still running after {timeout}s")
 
 
-async def wait_idle(session: ClientSession, timeout: float) -> None:
+async def wait_idle(session: ClientSession, timeout: float, x: float | None = None) -> None:
     """jog()'s `ok` means accepted, not physically finished - the machine can still
     briefly report Jog state after it returns, during which a regular G-code or
     setting-write command is rejected (error:9, Status_SystemGClock). Discovered
@@ -48,10 +49,11 @@ async def wait_idle(session: ClientSession, timeout: float) -> None:
     failed until this wait was added. See jog()'s docstring."""
     import json
 
-    # "Settled" = three non-moving reads in a row with the same position. A single
-    # Idle read isn't enough: right after a move's `ok` (accepted, not started) the
-    # controller can still report Idle before motion begins - seen in CI, where
-    # limits_test read X=14.984 mid-move after a lone Idle.
+    # Settled = three non-moving reads in a row with the same position, and - when the
+    # caller knows where the axis should end up - X at that target. Stability alone
+    # isn't enough: if the move starts late (a loaded CI runner can delay the
+    # simulator's motion thread), three reads of the *old* Idle position satisfy it
+    # before motion has begun. Seen twice in CI as limits_test reading X mid-move.
     deadline, streak, last = time.monotonic() + timeout, 0, None
     while time.monotonic() < deadline:
         result = await session.read_resource(AnyUrl("device://pico1/state"))
@@ -61,7 +63,8 @@ async def wait_idle(session: ClientSession, timeout: float) -> None:
             streak = 0
         else:
             streak = streak + 1 if key == last else 1
-            if streak >= 3:
+            at_target = x is None or (state["machine_position"] and abs(state["machine_position"][0] - x) < 0.01)
+            if streak >= 3 and at_target:
                 return
         last = key
         await asyncio.sleep(0.05)
@@ -116,12 +119,14 @@ async def main() -> int:
 
             await session.call_tool("acquire_control", {})
 
+            result = await session.read_resource(AnyUrl("device://pico1/state"))
+            start_x = json.loads(result.contents[0].text)["machine_position"][0]
             result = await session.call_tool("jog", {"axis": "X", "distance": 1.0, "feed_rate": 200})
             results["jog_out_ok"] = not result.isError
-            await wait_idle(session, 5)
+            await wait_idle(session, 20, x=start_x + 1.0)
             result = await session.call_tool("jog", {"axis": "X", "distance": -1.0, "feed_rate": 200})
             results["jog_back_ok"] = not result.isError
-            await wait_idle(session, 5)
+            await wait_idle(session, 20, x=start_x)
             print("jog out/back ->", "ok" if results["jog_out_ok"] and results["jog_back_ok"] else "FAIL")
 
             result = await session.read_resource(AnyUrl("device://pico1/settings"))

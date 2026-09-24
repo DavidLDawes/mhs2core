@@ -583,6 +583,51 @@ hardware scripts' logs, including three real `$REBOOT`s, now contain no tracebac
   reconnect was mostly the time the cable was out; the retry loop tries at least
   every 5 s.
 
+**Line-rate record (2026-09-24, Pico, threaded transport).** Maximum rate per block
+over the serial link, measured directly through `GrblLink`:
+
+| Blocks | Median per block | Rate |
+|---|---|---|
+| Non-motion line (`G91`), x1,000 | 0.997 ms | 999 lines/s |
+| One-step `G1` from an empty planner, x350 | 1.005 ms | 997 lines/s |
+| One-step `G1`, same direction, x4,000 | 1.042 ms | 766 lines/s overall (the planner briefly fills while the machine accelerates at the start) |
+
+So the ceiling is **~1,000 lines/s**, the Pico's own round trip, whether or not a line moves
+anything, as long as the planner has room. The server adds ~5% on top. From a file via
+`run_gcode_program(file=)`, 4,000 lines each:
+
+| File | Rate while sending | Planner free (of 400) | Limited by |
+|---|---|---|---|
+| Non-motion lines | 953 lines/s | - | the stream |
+| One-step moves, +0.004 mm (0.48 ms of motion each) | 739 lines/s | ~274 | the stream |
+| 0.02 mm moves (2.4 ms each), 2,000 lines | 443 lines/s | ~0 (full) | the motion |
+
+In practice, at 500 mm/min: blocks of about 0.01 mm or more keep the planner full and
+run at the programmed speed. Only single-step blocks are still stream-bound, at roughly
+40-50% of the programmed speed. **Measurement lesson:** one-step blocks must all go the
+**same direction**. Alternating +X/-X forces a full stop at every reversal, and at
+10 mm/s^2 a 0.004 mm move from rest to rest takes ~40 ms whatever the stream rate. A
+first attempt that alternated showed 22 lines/s with the planner completely full, which
+measured the physics, not the link. Zero-step moves (under 0.004 mm at 250 steps/mm)
+aren't planned at all, so they can't measure motion blocks either.
+
+**CI after merging #12: a script race, and a simulator crash.**
+- **The post-merge simulator job failed `limits_test`** by reading X=14.932 mid-move,
+  despite the item 21 settled-Idle rule. That rule requires three identical non-moving
+  reads, but if the move starts late (a loaded runner can delay the simulator's motion
+  thread), three reads of the *old* Idle position satisfy it before motion begins.
+  **Fixed:** every script's wait now also requires the *known target position* when
+  there is one (`limits_test`, `program_test`, `smoke_test`, `startup_while_moving_test`),
+  and the wait timeouts are raised (10 s to 30 s) for slow runners. Stress-tested with
+  the simulator on one CPU, then 4 CPUs; all four scripts pass on the Pico.
+- **Open: grblHAL/Simulator occasionally segfaults** (exit code 139). It was seen once
+  in ~62 single-CPU `limits_test` runs, and once at 4 CPUs in 4 full-suite runs (in
+  `ownership_test`). The runner's early-exit note flags it, so it can't be mistaken for
+  a link problem. This is a simulator bug, not mhs2core's, and it will make CI flaky
+  until it's fixed; any fix goes in the `DavidLDawes/Simulator` fork. A likely area to
+  look first is thread-shared state between its hardware and grbl threads, the same
+  class of bug as the atomics fix. Not investigated yet.
+
 ## What's next
 
 Everything from the original review-driven roadmap (items 1-18) is now done, and items

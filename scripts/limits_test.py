@@ -55,11 +55,12 @@ async def get_settings(session: ClientSession) -> dict:
     return json.loads(result.contents[0].text)
 
 
-async def wait_idle(session: ClientSession, timeout: float) -> None:
-    # "Settled" = three non-moving reads in a row with the same position. A single
-    # Idle read isn't enough: right after a move's `ok` (accepted, not started) the
-    # controller can still report Idle before motion begins - seen in CI, where
-    # limits_test read X=14.984 mid-move after a lone Idle.
+async def wait_idle(session: ClientSession, timeout: float, x: float | None = None) -> None:
+    # Settled = three non-moving reads in a row with the same position, and - when the
+    # caller knows where the axis should end up - X at that target. Stability alone
+    # isn't enough: if the move starts late (a loaded CI runner can delay the
+    # simulator's motion thread), three reads of the *old* Idle position satisfy it
+    # before motion has begun. Seen twice in CI as limits_test reading X mid-move.
     deadline, streak, last = time.monotonic() + timeout, 0, None
     while time.monotonic() < deadline:
         state = await get_state(session)
@@ -68,7 +69,8 @@ async def wait_idle(session: ClientSession, timeout: float) -> None:
             streak = 0
         else:
             streak = streak + 1 if key == last else 1
-            if streak >= 3:
+            at_target = x is None or (state["machine_position"] and abs(state["machine_position"][0] - x) < 0.01)
+            if streak >= 3 and at_target:
                 return
         last = key
         await asyncio.sleep(0.05)
@@ -128,7 +130,7 @@ async def main() -> int:
                     "move_axis to 15 with feed_rate=5000 (max_velocity=200) ->",
                     "accepted" if not result.isError else "FAIL: rejected",
                 )
-                await wait_idle(session, 10)
+                await wait_idle(session, 30, x=15.0)
                 landed = (await get_state(session))["machine_position"][0]
                 results["landed_at_target"] = abs(landed - 15.0) < 0.01
                 print(f"landed at X={landed}")
@@ -147,7 +149,7 @@ async def main() -> int:
                     "jog -5 from X=15 with feed_rate=5000 (max_velocity=200) ->",
                     "accepted" if not result.isError else "FAIL: rejected",
                 )
-                await wait_idle(session, 10)
+                await wait_idle(session, 30, x=10.0)
                 landed2 = (await get_state(session))["machine_position"][0]
                 results["jog_landed_at_target"] = abs(landed2 - 10.0) < 0.01
                 print(f"landed at X={landed2}")
@@ -204,7 +206,7 @@ async def main() -> int:
                     "move_axis",
                     {"axis": "X", "target": start_x, "mode": "absolute", "feed_rate": 200},
                 )
-                await wait_idle(session, 10)
+                await wait_idle(session, 30, x=start_x)
                 results["restored_start_position"] = not result.isError
                 await session.call_tool("release_control", {})
     finally:

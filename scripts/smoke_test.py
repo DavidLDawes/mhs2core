@@ -73,6 +73,7 @@ async def main() -> int:
             else:
                 print("not in Alarm, skipping $X")
 
+            start_x = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)["machine_position"][0]
             result = await session.call_tool(
                 "move_axis", {"axis": "X", "target": 1.0, "mode": "relative", "feed_rate": 300}
             )
@@ -93,9 +94,10 @@ async def main() -> int:
             # the Pico is still moving made the *next* script's server fail to start:
             # its startup `$$` got error:8 ("$ command ... unless controller state is
             # IDLE"). Found running smoke_test then native_autoreport_test back to back.
-            # Settled = three non-moving reads in a row with the same position; a lone
-            # Idle right after `ok` can come before the move has even started.
-            deadline, streak, last, state = time.monotonic() + 10, 0, None, None
+            # Settled = three non-moving reads in a row with the same position, back at the
+            # starting X. Stability alone can pass on the *old* position if the move starts
+            # late, before motion has begun.
+            deadline, streak, last, state = time.monotonic() + 30, 0, None, None
             while time.monotonic() < deadline:
                 state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
                 key = (state["state"], tuple(state["machine_position"] or ()))
@@ -103,7 +105,8 @@ async def main() -> int:
                     streak = 0
                 else:
                     streak = streak + 1 if key == last else 1
-                    if streak >= 3:
+                    at_start = state["machine_position"] and abs(state["machine_position"][0] - start_x) < 0.01
+                    if streak >= 3 and at_start:
                         break
                 last = key
                 await asyncio.sleep(0.05)

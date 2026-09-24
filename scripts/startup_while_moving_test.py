@@ -46,11 +46,12 @@ def start_move_raw(port: str) -> str:
     return status
 
 
-async def wait_idle(session: ClientSession, timeout: float) -> dict:
-    # "Settled" = three non-moving reads in a row with the same position. A single
-    # Idle read isn't enough: right after a move's `ok` (accepted, not started) the
-    # controller can still report Idle before motion begins - seen in CI, where
-    # limits_test read X=14.984 mid-move after a lone Idle.
+async def wait_idle(session: ClientSession, timeout: float, x: float | None = None) -> dict:
+    # Settled = three non-moving reads in a row with the same position, and - when the
+    # caller knows where the axis should end up - X at that target. Stability alone
+    # isn't enough: if the move starts late (a loaded CI runner can delay the
+    # simulator's motion thread), three reads of the *old* Idle position satisfy it
+    # before motion has begun. Seen twice in CI as limits_test reading X mid-move.
     deadline, streak, last = time.monotonic() + timeout, 0, None
     while True:
         state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
@@ -59,7 +60,8 @@ async def wait_idle(session: ClientSession, timeout: float) -> dict:
             streak = 0
         else:
             streak = streak + 1 if key == last else 1
-        if streak >= 3 or time.monotonic() > deadline:
+        at_target = x is None or (state["machine_position"] and abs(state["machine_position"][0] - x) < 0.01)
+        if (streak >= 3 and at_target) or time.monotonic() > deadline:
             return state
         last = key
         await asyncio.sleep(0.05)
@@ -89,15 +91,16 @@ async def main() -> int:
                 state = json.loads((await session.read_resource("device://pico1/state")).contents[0].text)
                 print("state after server start:", state["state"])
 
-                state = await wait_idle(session, 15)
+                state = await wait_idle(session, 30)
                 print("settled:", state["state"])
+                settled_x = state["machine_position"][0]
                 results["settled_idle"] = state["state"] == "Idle"
 
                 result = await session.call_tool(
                     "move_axis", {"axis": "X", "target": MOVE_BACK_MM, "mode": "relative", "feed_rate": 500}
                 )
                 results["moved_back"] = not result.isError
-                state = await wait_idle(session, 15)
+                state = await wait_idle(session, 30, x=settled_x + MOVE_BACK_MM)
                 print("after moving back:", state["state"], state.get("machine_position"))
                 results["back_idle"] = state["state"] == "Idle"
     except Exception as e:  # the pre-fix failure: the server dies during startup
