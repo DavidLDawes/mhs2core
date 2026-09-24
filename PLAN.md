@@ -6,8 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-24 (the simulator's occasional segfault is found and fixed in the user's
-fork, and CI builds the fix - item 24).
+Last updated 2026-09-24 (the bench Pico now runs firmware built from the user's core fork,
+including the build-info fix, verified with all nine hardware scripts - item 24).
 
 | # | Item | Status |
 |---|---|---|
@@ -34,7 +34,7 @@ fork, and CI builds the fix - item 24).
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
 | 23 | Thread-based serial transport replacing `pyserial-asyncio` | **done**, unit-tested + verified on hardware (including a physical USB unplug) and the simulator |
-| 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix |
+| 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -661,8 +661,8 @@ pass. The planner is then only read by the thread that mutates it. **Proven:**
   boot. It's harmless on the Pico (it stores adjacent flash as build info).
   **Fixed in the user's core fork** (`DavidLDawes/core#17`, merged): the string is
   copied into a zeroed `stored_line_t` before the write. Verified with AddressSanitizer
-  in the simulator: 0 reports on a first boot, and `$I=` round-trips unchanged. **Not
-  yet on the Pico**, which needs a firmware rebuild and reflash from that fork.
+  in the simulator: 0 reports on a first boot, and `$I=` round-trips unchanged. **Now on
+  the Pico too** - see "The bench Pico's firmware" below.
 - **A simulator race that could stall, not crash:** ThreadSanitizer reports hundreds of
   cross-thread accesses, mostly in the simulated UART and stepper buffers. Most are
   single-producer/single-consumer designs with fences, likely TSan false positives. One
@@ -678,6 +678,28 @@ pass. The planner is then only read by the thread that mutates it. **Proven:**
 it ignores SIGTERM; use `timeout -s KILL`, and end stdin-mode input with `^F` (0x06)
 for a clean exit. A verification container hung for 24 minutes on exactly this before
 being killed.
+
+**The bench Pico's firmware (2026-09-24).** The Pico was reflashed with grblHAL built
+from the user's core fork's `main` (`DavidLDawes/core` `9fd9508`): the build-info fix plus
+40 other fork commits (planner/stepper performance work, the ISR `free()` and M62-M65
+use-after-free fixes, the settings-changed hook fix), 41 past the upstream `516e5ad` it
+ran before.
+- **Where it's built:** the firmware comes from `play/RP2040`'s own `grbl` submodule, not
+  `play/core`, via `play/build.sh`, then `play/flash.sh` over SWD with the attached Debug
+  Probe (its UART is COM5). `DavidLDawes/RP2040#5` records that pin and points the
+  submodule at the fork; `9fd9508` isn't in upstream, so the old URL couldn't fetch it.
+- **Before flashing:** the Pico's `$I` and all 87 `$$` settings were saved, plus a full
+  2 MB flash backup (`openocd` `dump_image … 0x10000000 0x200000`). The backup showed the
+  Pico had been running the Sep 21 `RP2040/build` image exactly.
+- **Checked after flashing:**
+  - the disassembly shows the fix is in the image;
+  - "Verified OK" from `flash.sh`;
+  - all 87 settings identical (`SETTINGS_VERSION` 23 in both cores);
+  - all nine hardware scripts pass, including three real `$REBOOT`s;
+  - `$I=` round-trips (tested, then restored to empty);
+  - `stream_throughput.py` is equal or better. The 0.005 mm case keeps the planner
+    much fuller (median free 190 -> 36; 3.6 -> 3.4 s), consistent with the fork's
+    planner work.
 
 ## What's next
 
