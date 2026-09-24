@@ -25,18 +25,33 @@ retrying the same port with backoff until it comes back. Confirmed on hardware a
 several `$REBOOT` cycles that a Pico re-enumerates as the same COM port on a given PC,
 which is what makes "just keep retrying this port" a reasonable strategy rather than a
 port-discovery problem.
+
+The byte transport underneath is a plain pyserial port with a dedicated reader thread
+(`_open_transport()`), not `pyserial-asyncio`. On Windows `pyserial-asyncio` polls the
+port with `call_later()`, and the event loop's ~15.6 ms timer rounded every command up
+to a full tick: ~14-16 ms per line against the Pico's 1.0 ms, capping program streaming
+at ~70-100 lines/s (PLAN.md items 22-23). A thread blocked in `read()` wakes as soon as
+bytes arrive, on every OS, with no polling.
 """
 
 from __future__ import annotations
 
 import asyncio
 import re
+import threading
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
-import serial_asyncio
+import serial
 
 BAUD = 115200  # ignored by native USB CDC, but the API wants one
+
+# The reader thread's read() timeout. Not a poll interval: read() returns the moment a
+# byte arrives. This only bounds how long close() waits for the thread to notice.
+READ_TIMEOUT_S = 0.05
+# A write that can't complete in this long means the device isn't accepting data; the
+# link treats that as a drop (and reconnects) rather than blocking the event loop.
+WRITE_TIMEOUT_S = 2.0
 
 # Realtime command bytes. Legacy single-char forms for the three long-standing ones
 # (universally supported); the extended (0x80-0xBF) form where there is no legacy
@@ -69,6 +84,98 @@ class GrblCommandError(Exception):
         self.line = line
         self.reply = reply
         self.output = output
+
+
+def _read_forever(
+    port: serial.SerialBase,
+    reader: asyncio.StreamReader,
+    loop: asyncio.AbstractEventLoop,
+    stop: threading.Event,
+) -> None:
+    """The reader thread: block in read(), hand each chunk to the event loop.
+
+    An empty read is just the timeout expiring, not end-of-stream. The stream ends
+    only when the port fails (unplugged, driver reset, a real reboot) or close() is
+    called. Either way this thread closes the port itself - on Windows a handle left
+    open keeps the COM port exclusively claimed, so the reconnect's reopen would fail
+    with "Access is denied" - and then feeds EOF, which GrblLink's reader loop already
+    treats as a drop.
+    """
+    try:
+        while not stop.is_set():
+            data = port.read(port.in_waiting or 1)
+            if data:
+                loop.call_soon_threadsafe(reader.feed_data, data)
+    except Exception:
+        pass  # the port went away (or close() closed it under us) - same as EOF
+    finally:
+        try:
+            port.close()
+        except Exception:
+            pass
+        try:
+            loop.call_soon_threadsafe(reader.feed_eof)
+        except RuntimeError:
+            pass  # the event loop is already closed; nobody is left to read
+
+
+class _SerialWriter:
+    """The write half GrblLink needs - write(), drain(), close() - over a pyserial
+    port whose read half belongs to a `_read_forever()` thread. pyserial supports
+    reading on one thread while writing on another (separate overlapped operations
+    on Windows, separate syscalls on POSIX)."""
+
+    def __init__(self, port: serial.SerialBase, thread: threading.Thread, stop: threading.Event):
+        self._port = port
+        self._thread = thread
+        self._stop = stop
+
+    def write(self, data: bytes) -> None:
+        """Synchronous: a USB CDC write of a command line is microseconds. Bounded by
+        WRITE_TIMEOUT_S; a failure closes the port so the reader thread ends the
+        stream and GrblLink reconnects, then raises GrblLinkError to the caller."""
+        try:
+            self._port.write(data)
+        except Exception as e:
+            self._end_stream()
+            raise GrblLinkError(f"write failed: {e}") from e
+
+    async def drain(self) -> None:
+        """write() already handed the bytes to the OS; nothing is buffered here."""
+
+    def close(self) -> None:
+        self._end_stream()
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+
+    def _end_stream(self) -> None:
+        self._stop.set()
+        try:
+            self._port.close()  # unblocks a read() in progress
+        except Exception:
+            pass
+
+
+async def _open_transport(url: str, baudrate: int) -> tuple[asyncio.StreamReader, _SerialWriter]:
+    """Open `url` (a COM port, /dev/tty*, or any pyserial URL such as `socket://`)
+    and start its reader thread. Returns the same (reader, writer) pair shape
+    `serial_asyncio.open_serial_connection()` did, so GrblLink's protocol code is
+    unchanged. Raises if the port can't be opened, which the reconnect loop retries."""
+    port = await asyncio.to_thread(
+        serial.serial_for_url,
+        url,
+        baudrate=baudrate,
+        timeout=READ_TIMEOUT_S,
+        write_timeout=WRITE_TIMEOUT_S,
+    )
+    loop = asyncio.get_running_loop()
+    reader = asyncio.StreamReader()
+    stop = threading.Event()
+    thread = threading.Thread(
+        target=_read_forever, args=(port, reader, loop, stop), name=f"grbl-read {url}", daemon=True
+    )
+    thread.start()
+    return reader, _SerialWriter(port, thread, stop)
 
 
 @dataclass
@@ -125,7 +232,7 @@ class GrblLink:
         self._on_status = on_status
         self._on_connection_change = on_connection_change
         self._reader: asyncio.StreamReader | None = None
-        self._writer: asyncio.StreamWriter | None = None
+        self._writer: _SerialWriter | None = None
         self._reader_task: asyncio.Task | None = None
         self._supervisor_task: asyncio.Task | None = None
         self._closing = False
@@ -158,9 +265,7 @@ class GrblLink:
             self._writer.close()
 
     async def _open_once(self) -> None:
-        self._reader, self._writer = await serial_asyncio.open_serial_connection(
-            url=self.port, baudrate=self.baud
-        )
+        self._reader, self._writer = await _open_transport(url=self.port, baudrate=self.baud)
         self._reader_task = asyncio.create_task(self._reader_loop())
         self.connected = True
         if self._on_connection_change is not None:

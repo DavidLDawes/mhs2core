@@ -6,9 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-24 (programs can be read server-side from `MHS_PROGRAM_DIR`, and
-streaming throughput was measured: the ~100 lines/s ceiling is `pyserial-asyncio`'s polling
-on Windows, not the protocol - item 22).
+Last updated 2026-09-24 (a thread-based serial transport replaced `pyserial-asyncio`:
+1.00 ms per line on the Pico, the hardware's own round trip, instead of 13.7 ms - item 23).
 
 | # | Item | Status |
 |---|---|---|
@@ -27,13 +26,14 @@ on Windows, not the protocol - item 22).
 | 13 | Ownership/exclusivity model (proposal §4 uncertainty 1) | **done**, unit-tested + verified on hardware |
 | 14 | Richer capability manifest: aux ports, spindle, coolant (proposal §4 uncertainty 2) | **done**, verified on hardware; the `async` port bit is NOT exposed over the wire - see below |
 | 15 | Safety confirmation model for physical actuation (proposal §4 uncertainties 3-4) | **done**, verified on hardware |
-| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (131 tests) + GitHub Actions |
+| 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (138 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
 | 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now seven) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
+| 23 | Thread-based serial transport replacing `pyserial-asyncio` | **done**, unit-tested + verified on hardware (including a physical USB unplug) and the simulator |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -156,7 +156,7 @@ passing both locally and in a fresh Ubuntu container matching what CI actually r
 just "should work on Linux too").
 
 **`tests/test_grbl_link_transport.py`** is the piece that closes this item out. Only
-`serial_asyncio.open_serial_connection()` is mocked (a `FakeTransport` standing in for
+`grbl_link._open_transport()` is mocked (since item 23; originally `serial_asyncio.open_serial_connection()`) - a `FakeTransport` standing in for
 both the `StreamReader`/`StreamWriter` GrblLink gets from it, driven line-by-line with
 `feed()`/`feed_eof()`, plus a `ConnectSequencer` that scripts what a *retry* attempt
 gets - a transport, or an exception) - everything downstream (`connect`/`_open_once`/
@@ -523,12 +523,65 @@ the Linux simulator tier can't see it.
 So grbl's character-counting protocol (keeping several lines in flight to fill the
 1024-byte RX buffer) is **not** the fix it looked like: it would cost the
 one-command-in-flight design, which has already prevented two bugs, to work around a
-transport problem. **Proposed, not done:** a Windows transport in `GrblLink` that reads on
-a dedicated thread (blocking reads handed to the loop with `call_soon_threadsafe`) instead
-of the polling `pyserial-asyncio` transport. That should bring per-line time near the 1 ms
-the hardware allows, enough to keep the planner fed for segments down to ~1 ms at this
-machine's speeds. It needs its own mocked-transport tests and a re-run of
-`stream_throughput.py` on the Pico to prove it.
+transport problem. **Built in item 23** as a thread-based transport, on every OS rather
+than Windows only.
+
+### Thread-based transport (item 23)
+
+`GrblLink` no longer uses `pyserial-asyncio`. `_open_transport()` opens a plain pyserial
+port (`serial_for_url`, so COM ports and `socket://` alike) and starts a reader thread
+that blocks in `read()` and hands each chunk to the loop with `call_soon_threadsafe`, so a
+reply is seen the moment it arrives. A small writer supplies the `write()`/`drain()`/
+`close()` that `GrblLink` uses. It plugs in exactly where
+`serial_asyncio.open_serial_connection()` did, so the reader loop, command lock,
+reconnect supervisor and stale-sentinel guard are untouched. One transport on every OS
+means the Linux simulator tier now exercises it on every push.
+
+Two details are load-bearing: an empty `read()` is only the 50 ms timeout, never
+end-of-stream; and the reader thread **closes the port itself** when the stream ends.
+On Windows a leaked handle keeps the COM port claimed, so the reconnect's reopen would
+fail with "Access is denied". A write failure (bounded by a 2 s write timeout) closes
+the port too, so a stalled device becomes an ordinary drop-and-reconnect rather than a
+blocked event loop. Thread-safety relies on pyserial supporting a read on one thread and
+a write on another.
+
+**Measured on the Pico:**
+
+| | Before (`pyserial-asyncio`) | After (threaded) |
+|---|---|---|
+| `GrblLink` per line (median, 300 lines) | 13.7 ms, ~78 lines/s | **1.00 ms, 998 lines/s** (raw pyserial: 1.00 ms) |
+| Idle CPU while connected | 0.62% of a core | **0.31%** |
+| 0.1 mm segments: planner free, wall/motion | 291 of 400, 11.3/9.6 s | **0 (full)**, 11.3/9.6 s |
+| 0.02 mm segments | 390, 15.4/3.6 s | **0 (full)**, **5.6**/3.6 s |
+| 0.005 mm segments | 395 (starved), 20.1/1.2 s | **~190**, **3.6**/1.2 s |
+
+The ~2 s left between wall and motion time is constant across cases: job start plus
+the script's own end-of-job detection. `timeBeginPeriod(1)` was tried as a stopgap: it
+got 1.40 ms per line but raised idle CPU to 3.44%, because `pyserial-asyncio` kept polling,
+just faster. The threaded transport beats it on both counts.
+
+**Side effect, confirmed:** the `SerialException` traceback that `pyserial-asyncio`'s
+own polling logged on every disconnect (a `CLAUDE.md` known limitation) is gone. The
+hardware scripts' logs, including three real `$REBOOT`s, now contain no tracebacks.
+
+**Verified:**
+- 7 new transport tests (`tests/test_serial_transport.py`): pyserial's `loop://`
+  loopback for round trips, timeouts and close, a fake port for read/write failures,
+  and a full `GrblLink` drop-and-reconnect onto a fresh port. Stable over 10 runs.
+- The 34 protocol tests pass unchanged, with the patch target renamed.
+- 138 tests total on Linux.
+- All 9 hardware scripts pass on the Pico, including `reconnect_test` and
+  `native_autoreport_test` (disconnects are now detected by the reader thread).
+- The simulator suite passes 7/7 three times on Linux over `socket://`.
+- `pyserial-asyncio` is removed from `pyproject.toml` and confirmed absent in a clean
+  install.
+- **Physical USB unplug and replug on the Pico** (the one disconnect path no script
+  can trigger; done by hand, watched by a small script): the drop was detected, and
+  the link reconnected on its own once the cable was back. That also proves the
+  reader thread released the COM handle, since Windows refuses the reopen otherwise.
+  `$I` and a status request both succeeded afterwards. The 88.7 s from drop to
+  reconnect was mostly the time the cable was out; the retry loop tries at least
+  every 5 s.
 
 ## What's next
 
@@ -536,8 +589,9 @@ Everything from the original review-driven roadmap (items 1-18) is now done, and
 19-22 added the simulator CI tier, the machine description, startup-while-moving, and
 program files. Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
 simulator's lost status reports (fixed in the fork). CI builds the fork's merged
-`master` (`a6337bf`). **Proposed next:** the Windows `GrblLink` transport from item 22,
-which is about 15x streaming throughput for dense programs. Otherwise, nothing
+`master` (`a6337bf`). Item 23 replaced the transport, making streaming about 13x faster
+on Windows and matching the hardware's 1 ms round trip, verified on hardware down to a
+physical USB unplug. Otherwise, nothing
 open is a gap in what was planned;
 what's left is either genuinely new scope this project never committed to, or small
 hardening nobody's hit a concrete need for yet:

@@ -3,7 +3,7 @@ serial transport - no hardware, but exercising the real reader loop, `_cmd_lock`
 reply queue, and reconnect/backoff code, not just the pure `GrblStatus.parse()`
 tests in test_grbl_link.py.
 
-`serial_asyncio.open_serial_connection()` is the only thing mocked - everything
+`grbl_link._open_transport()` is the only thing mocked - everything
 downstream of it (GrblLink.connect/_open_once/_reader_loop/_handle_line/
 send_command/send_realtime/request_status/_supervise/_mark_disconnected/close) is
 the real code, driven with a fake reader/writer that a test controls line by line.
@@ -24,7 +24,7 @@ from mhs2core.grbl_link import GrblCommandError, GrblLink, GrblLinkError, GrblSt
 
 class FakeTransport:
     """Stands in for both the asyncio.StreamReader and StreamWriter GrblLink gets
-    from serial_asyncio.open_serial_connection() - readline()/write()/drain()/close()
+    from _open_transport() - readline()/write()/drain()/close()
     are all it needs from either. A test feeds inbound lines with feed()/feed_eof()
     and inspects outbound bytes via .written."""
 
@@ -55,7 +55,7 @@ class FakeTransport:
 
 
 class ConnectSequencer:
-    """Patched in for serial_asyncio.open_serial_connection. Each call consumes one
+    """Patched in for grbl_link._open_transport. Each call consumes one
     scripted item off a queue - a FakeTransport (connection succeeds) or an
     Exception instance (connection attempt fails, as _supervise()'s retry loop
     expects to sometimes see)."""
@@ -68,7 +68,7 @@ class ConnectSequencer:
 
     async def __call__(self, url: str, baudrate: int):
         if not self._queue:
-            raise AssertionError("open_serial_connection called with nothing scripted")
+            raise AssertionError("_open_transport called with nothing scripted")
         item = self._queue.pop(0)
         if isinstance(item, Exception):
             raise item
@@ -78,7 +78,7 @@ class ConnectSequencer:
 @pytest.fixture
 def sequencer(monkeypatch) -> ConnectSequencer:
     seq = ConnectSequencer()
-    monkeypatch.setattr("mhs2core.grbl_link.serial_asyncio.open_serial_connection", seq)
+    monkeypatch.setattr("mhs2core.grbl_link._open_transport", seq)
     return seq
 
 

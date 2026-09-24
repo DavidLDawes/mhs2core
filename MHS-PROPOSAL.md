@@ -223,7 +223,7 @@ real timing still need the Pico.
 **§5's suggested starting point — all nine items done, verified on hardware.** `info`,
 `capabilities`, `settings`, `settings/{n}/description`, `state` (subscribed),
 `run_gcode_line`, `move_axis`, `home`, `send_realtime_command`, `emergency_stop`. Built in
-Python against `mcp<2`'s `FastMCP` and `pyserial-asyncio`, reusing `serial_bridge.py`'s
+Python against `mcp<2`'s `FastMCP` and `pyserial` (a thread-based transport, since item 23), reusing `serial_bridge.py`'s
 send-and-wait protocol rather than reimplementing it, exactly as proposed.
 
 **§2's resource table — done, with one deliberate gap against what this section originally
@@ -326,7 +326,7 @@ limits layer this proposal didn't originally ask for. The one piece of unfinishe
 own multiplexing logic (line replies vs. realtime bytes vs. status reports vs. a
 mid-command disconnect, arriving interleaved on one stream) - is now closed too:
 `tests/test_grbl_link_transport.py` drives the real `GrblLink` code against a mocked
-serial transport (only `serial_asyncio.open_serial_connection()` is faked), including a
+serial transport (only `grbl_link._open_transport()` is faked), including a
 regression test for the stale-disconnect-sentinel bug that was previously only ever
 reproducible on real hardware. Beyond that, the simulator CI tier above now runs the
 protocol-level hardware scripts on every push. Everything genuinely still open is exactly
