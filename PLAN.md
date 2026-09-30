@@ -34,6 +34,7 @@ including the build-info fix, verified with all nine hardware scripts - item 24)
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
 | 23 | Thread-based serial transport replacing `pyserial-asyncio` | **done**, unit-tested + verified on hardware (including a physical USB unplug) and the simulator |
+| 25 | Several boards: select by USB serial, exclusive open, device-id rule, driver check, identity; `list_boards.py`, `mcp_config.py` (Controller/PICO2-PLAN.md item 3) | **done**, unit-tested (181) + verified on the Pico 2: hardware suite 9/9, reboot scripts via `hwgrep://SER=`, refusals (wrong driver, busy board, ambiguous selector, bad id). Found and fixed on the way: a close-order race that crashed a server once in ~25 startups |
 | 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
@@ -700,6 +701,58 @@ ran before.
   - `stream_throughput.py` is equal or better. The 0.005 mm case keeps the planner
     much fuller (median free 190 -> 36; 3.6 -> 3.4 s), consistent with the fork's
     planner work.
+
+### Several boards (item 25)
+
+Implements Controller/PICO2-PLAN.md 2.2-2.3 (approach A, one server per board), now
+that a Pico 2 is on the bench next to the Pico.
+
+- `ports.resolve_port()` resolves `MHS_SERIAL_PORT` on every (re)connect. For
+  `hwgrep://<regex>` it requires exactly one match, where pyserial's own handler takes
+  the first: every grblHAL Pico enumerates as 2E8A:000A, so a loose pattern would pick
+  a board at random. `hwgrep://SER=<usb serial>` is how boards are selected.
+- **Exclusive open** for real serial ports (`exclusive=True`; not for `socket://` or
+  `loop://`). Windows already refuses a second open ("Access is denied", confirmed); on
+  Linux/macOS two servers could otherwise share a board and take each other's replies.
+- `MHS_DEVICE_ID` must match `^[a-z0-9]([a-z0-9-]*[a-z0-9])?$`, checked at startup:
+  spaces break `device://` URIs, and upper case can be folded by clients.
+- `MHS_EXPECT_DRIVER`: `$I`'s `[DRIVER:...]` must name that MCU. At startup a mismatch
+  refuses to start. After a reconnect (a re-flash comes back this way) the link is
+  closed and `.../state` carries the reason.
+- `info.connection` and the capabilities `connection`/description say which physical
+  board this is: selector, port, USB serial.
+- `scripts/list_boards.py` and `scripts/mcp_config.py` read the bench registry
+  (`registry.py`).
+
+**Verified on the Pico 2 (COM7, RP2350 A2):**
+- All 9 hardware scripts pass, in the documented order.
+- `reconnect_test`, `native_autoreport_test` and `smoke_test` also pass with
+  `hwgrep://SER=04A8F0064465D11` as the port.
+- An ad-hoc MCP client confirmed:
+  - `hwgrep` resolves to COM7, and `info`/`capabilities` report the serial;
+  - a second server on the same board is refused;
+  - `MHS_EXPECT_DRIVER=RP2040` refuses to start;
+  - `hwgrep://2E8A` is refused (it matches the Debug Probe too);
+  - an invalid id is refused.
+- `list_boards.py` found the board, skipped it while another process held the port, and
+  flagged `$18=1` on the A2 (then restored).
+
+**Found on the way:**
+- **A close-order race.** In one of ~25 wrong-driver refusals the process died with
+  0xC0000005 (access violation). `_SerialWriter.close()` closed the port from the event
+  loop's thread while the reader thread could be inside `read()`; on Windows that frees
+  overlapped-I/O state under the read. Now the reader is told to stop and closes the
+  port itself (it wakes within `READ_TIMEOUT_S`), with the old forced close only as a
+  fallback. After the change: 30 of 30 refusals clean, and the full suite, including both
+  reboot scripts, passes. The race predates this item; the refusal path, which closes and
+  exits at once, is what exposed it.
+- **`confirm_test` depended on script order.** It assumed the machine starts at 0,0,0, but
+  `program_test` cancels a job part-way and can leave X at 0.012. It now compares with
+  the position read just before.
+
+Not verified: the post-reconnect identity check against a genuinely re-flashed board.
+That needs an image for a different chip, which the Pico 2 would refuse to boot. It's
+covered by unit tests with a fake link.
 
 ## What's next
 

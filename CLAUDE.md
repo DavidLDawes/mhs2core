@@ -18,7 +18,7 @@ something non-obvious, the same way `core/PLAN.md` is maintained in the sibling 
 
 ## Architecture
 
-Five files, one responsibility each:
+Seven files, one responsibility each:
 
 - **`mhs2core/grbl_link.py`** - the transport. `GrblLink` is a long-lived asyncio
   connection to one controller, multiplexing three kinds of traffic on one serial port:
@@ -44,6 +44,16 @@ Five files, one responsibility each:
   at. No I/O in the module itself (`from_dict()` takes an already-parsed dict, same
   convention as `parsing.py`) - reading the file is `server.py`'s job. Unit-tested
   (`tests/test_limits.py`).
+- **`mhs2core/ports.py`** - which port is which board: `resolve_port()` turns
+  `MHS_SERIAL_PORT` into the port to open, resolving `hwgrep://<regex>` itself and refusing
+  zero or several matches (pyserial's own hwgrep silently takes the first, and every
+  grblHAL Pico shares VID:PID 2E8A:000A). Also the device-id rule and whether a port is
+  opened exclusively. `GrblLink` calls it on every (re)connect. No I/O beyond listing
+  ports; unit-tested with hand-built port lists (`tests/test_ports.py`).
+- **`mhs2core/registry.py`** - reads the bench registry (`Controller/bench/boards.json`,
+  via `MHS_BOARDS` or next to this checkout) for `scripts/list_boards.py` and
+  `scripts/mcp_config.py`. The server never reads it; it's configured by environment
+  variables, one process per board. Unit-tested (`tests/test_registry.py`).
 - **`mhs2core/server.py`** - the MCP wiring: `FastMCP` resources and tools built on top of
   a `GrblLink`, a `ControlRegistry`, and a `LimitsConfig`, plus the `resources/subscribe`
   machinery for `.../state`.
@@ -164,14 +174,29 @@ Five files, one responsibility each:
   only covered by `tests/test_ownership.py`'s mocked-session unit tests - keep both when you
   touch this, since each proves something the other structurally cannot.
 
+- **Let the reader thread close the port.** `_SerialWriter.close()` sets the stop flag and
+  waits for the reader thread, which closes the port itself in its `finally`. The port is
+  closed from outside only if the thread hasn't finished. Closing it from another thread
+  while the reader is inside `read()` crashed a server once in ~25 startups with an access
+  violation on Windows (the refusal path: close, then exit at once). After the change,
+  30 of 30 were clean (PLAN.md item 25).
+- **Board identity is checked, not assumed.** `MHS_EXPECT_DRIVER` is compared with `$I`'s
+  `[DRIVER:...]` at startup (a mismatch refuses to start) and again after every
+  reconnect, because re-flashing a board reconnects through the same path. A mismatch
+  then closes the link, and `.../state` reports why. `$I` is answered even mid-motion
+  (`allow_blocking` in core's system.c), so the startup check is safe while moving.
+
 ## Known limitations (see `PLAN.md` for the fuller list)
 
 - **`capabilities`'s aux-port entries carry no capability bits**, including the `async`
   one - not a gap in this project, a gap in what `$PINS` puts on the wire at all (see above).
-- **Single device, single session assumed.** `DEVICE_ID` is one fixed value from an
-  environment variable; the `_subscribers` registry is written to support multiple sessions
-  correctly (a set per URI) but stdio transport only ever has one client per server process
-  in practice.
+- **One board per server process, by design.** Several boards means several servers
+  (PICO2-PLAN 2.3, approach A): select each by USB serial (`hwgrep://SER=...`), give each
+  its own `MHS_DEVICE_ID`, and `scripts/mcp_config.py` writes the client config from the
+  bench registry. Each server's `emergency_stop` stops only its own board. A single
+  process driving several boards (approach B) is deferred. The `_subscribers` registry
+  supports multiple sessions (a set per URI), but stdio only ever has one client per
+  process.
 - **`_jobs` is never pruned.** Every `run_gcode_program()` job stays in memory for the life
   of the server process. Fine for a bench session; not for a long-lived deployment running
   many jobs over days.
