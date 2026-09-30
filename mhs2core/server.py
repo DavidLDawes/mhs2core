@@ -15,7 +15,20 @@ Run it with the serial port set:
     MHS_SERIAL_PORT=COM6 python -m mhs2core.server
 
 `MHS_DEVICE_ID` (default "pico1") is the `{device_id}` this server answers to in every
-resource URI; a request for any other id is rejected rather than silently ignored.
+resource URI; a request for any other id is rejected rather than silently ignored. It
+must be lowercase letters, digits and '-' (`ports.validate_device_id()`); the server
+refuses to start otherwise.
+
+## Several boards: one server per board
+
+Run one mhs2core per board, each with its own `MHS_DEVICE_ID`. Select a board by its
+USB serial, not its COM number: `MHS_SERIAL_PORT=hwgrep://SER=<usb serial>`. The port is
+resolved on every (re)connect and a selector matching no board or several is refused
+(`ports.resolve_port()`); real serial ports are opened exclusively, so two servers can't
+share one board. `MHS_EXPECT_DRIVER` (optional, e.g. `RP2350`) is checked against `$I`'s
+`[DRIVER:...]` at startup - a mismatch refuses to start - and again after every
+reconnect, since re-flashing a board causes one: then the link is closed and
+`.../state` says why, rather than driving a board running an unexpected image.
 
 ## `.../state` and `resources/subscribe`
 
@@ -74,6 +87,7 @@ from pydantic import AnyUrl
 from .grbl_link import GrblCommandError, GrblLink, GrblLinkError, GrblStatus, REALTIME_BYTES
 from .limits import LimitsConfig
 from .ownership import ControlRegistry
+from .ports import validate_device_id
 from .parsing import (
     parse_alarm_catalog,
     parse_aux_ports,
@@ -97,6 +111,8 @@ STARTUP_IDLE_WAIT_S = float(os.environ.get("MHS_STARTUP_IDLE_WAIT_S", "30"))
 PROGRAM_DIR = os.environ.get("MHS_PROGRAM_DIR")  # unset: run_gcode_program(file=) disabled
 PROGRAM_MAX_BYTES = int(os.environ.get("MHS_PROGRAM_MAX_BYTES", str(10 * 1024 * 1024)))
 LIMITS_CONFIG_PATH = os.environ.get("MHS_LIMITS_CONFIG")
+EXPECT_DRIVER = os.environ.get("MHS_EXPECT_DRIVER") or None  # e.g. "RP2350"
+IDENTITY_RETRIES = 3
 
 # Who may currently call the motion/reboot-commanding tools - see ownership.py.
 _control = ControlRegistry(timeout_s=CLAIM_TIMEOUT_S)
@@ -129,6 +145,11 @@ _SETTING_WRITE_RE = re.compile(r"^\$(\d+)=(.*)$")
 # proposal §4 uncertainty 5).
 _subscribers: dict[str, set] = {}
 _poll_task: asyncio.Task | None = None
+
+# The link, for the post-reconnect identity check (GrblLink's connection hook has no
+# request context), and why the link was closed if that check failed.
+_active_link: GrblLink | None = None
+_identity_error: str | None = None
 
 
 @dataclass
@@ -186,6 +207,8 @@ async def _read_auto_report_interval_when_idle(link: GrblLink, timeout: float) -
 
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
+    global _active_link, _identity_error
+    validate_device_id(DEVICE_ID)
     port = os.environ.get("MHS_SERIAL_PORT")
     if not port:
         raise RuntimeError(
@@ -211,6 +234,17 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         on_connection_change=_on_connection_change,
     )
     await link.connect()
+    if link.resolved is not None:
+        logger.info(
+            "%s: %s -> %s (USB serial %s)", DEVICE_ID, port, link.resolved.device, link.resolved.usb_serial
+        )
+    if EXPECT_DRIVER:
+        problem = check_driver(parse_bracket_lines(await link.send_command("$I")), EXPECT_DRIVER)
+        if problem:
+            await link.close()
+            raise RuntimeError(f"{DEVICE_ID}: {problem} - refusing to start")
+    _identity_error = None
+    _active_link = link
     interval = await _read_auto_report_interval_when_idle(link, STARTUP_IDLE_WAIT_S)
     app_ctx = AppContext(link=link, hw_auto_report_active=interval > 0, limits=limits)
     if app_ctx.hw_auto_report_active:
@@ -222,7 +256,40 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         if _poll_task is not None:
             _poll_task.cancel()
             _poll_task = None
+        _active_link = None
         await link.close()
+
+
+def check_driver(info_tags: dict[str, str], expected: str) -> str | None:
+    """None if `$I`'s `[DRIVER:...]` names the expected MCU (e.g. "RP2350" matches
+    "RP2350@150MHz", case-insensitively), otherwise what's wrong. Pure; unit-tested."""
+    driver = info_tags.get("DRIVER")
+    if not driver:
+        return f"$I reports no DRIVER, expected {expected!r}"
+    if driver.split("@")[0].strip().upper() != expected.strip().upper():
+        return f"board reports DRIVER {driver!r}, expected {expected!r} (wrong image, or the wrong board?)"
+    return None
+
+
+async def _verify_identity_after_reconnect(link: GrblLink) -> None:
+    """After a reconnect, check MHS_EXPECT_DRIVER again: a board that was re-flashed
+    comes back through exactly this path. On a mismatch, close the link (it will not
+    reconnect) and record why, so .../state reports it and nothing is sent to it."""
+    global _identity_error
+    for attempt in range(IDENTITY_RETRIES):
+        try:
+            info = parse_bracket_lines(await link.send_command("$I"))
+            break
+        except (GrblCommandError, GrblLinkError):
+            if attempt == IDENTITY_RETRIES - 1 or not link.connected:
+                return  # dropped again; the next reconnect checks again
+            await asyncio.sleep(0.5)
+    problem = check_driver(info, EXPECT_DRIVER)
+    if problem:
+        _identity_error = f"{problem} - link closed after reconnect"
+        logger.error("%s: %s", DEVICE_ID, _identity_error)
+        await link.close()
+        await _notify_state_subscribers(GrblStatus(state="Disconnected"))
 
 
 mcp = FastMCP("mhs2core", lifespan=app_lifespan)
@@ -273,6 +340,8 @@ async def _on_connection_change(connected: bool) -> None:
     """
     if connected:
         logger.info("reconnected to %s", DEVICE_ID)
+        if EXPECT_DRIVER and _active_link is not None:
+            asyncio.create_task(_verify_identity_after_reconnect(_active_link))
     else:
         logger.warning("disconnected from %s", DEVICE_ID)
         await _notify_state_subscribers(GrblStatus(state="Disconnected"))
@@ -438,8 +507,23 @@ def _check_device(device_id: str) -> None:
 async def get_info(device_id: str, ctx: Context) -> dict:
     """Identity: firmware/driver version and build options, from `$I`."""
     _check_device(device_id)
-    lines = await _link(ctx).send_command("$I")
-    return parse_bracket_lines(lines)
+    link = _link(ctx)
+    info = parse_bracket_lines(await link.send_command("$I"))
+    info["connection"] = _connection_info(link)
+    return info
+
+
+def _connection_info(link: GrblLink) -> dict:
+    """Which physical board this server is on: the configured selector, the port it
+    resolved to, and the board's USB serial (the chip's unique ID)."""
+    resolved = link.resolved
+    return {
+        "device_id": DEVICE_ID,
+        "selector": link.port,
+        "port": resolved.device if resolved else None,
+        "usb_serial": resolved.usb_serial if resolved else None,
+        "expect_driver": EXPECT_DRIVER,
+    }
 
 
 @mcp.resource("device://{device_id}/capabilities")
@@ -477,7 +561,9 @@ async def get_capabilities(device_id: str, ctx: Context) -> dict:
     aux_ports = parse_aux_ports(await link.send_command("$PINS"))
     spindles = parse_spindles(await link.send_command("$SPINDLESH"))
     info_tags = parse_bracket_lines(await link.send_command("$I"))
-    return _build_capabilities(device_id, settings, aux_ports, spindles, info_tags, _limits(ctx))
+    return _build_capabilities(
+        device_id, settings, aux_ports, spindles, info_tags, _limits(ctx), connection=_connection_info(link)
+    )
 
 
 def _setting_float(settings: dict[int, str], n: int) -> float | None:
@@ -502,6 +588,7 @@ def _build_capabilities(
     spindles: list[dict],
     info_tags: dict[str, str],
     limits: LimitsConfig,
+    connection: dict | None = None,
 ) -> dict:
     """get_capabilities()'s result from already-read controller output - pure, so it
     can be unit-tested against real captured `$$`/`$I` output without a link."""
@@ -544,6 +631,7 @@ def _build_capabilities(
         "aux_digital_out": aux_ports["out"],
         "spindles": spindles,
         "coolant": parse_coolant_capabilities(info_tags),
+        "connection": connection,
     }
     caps["description"] = _describe_machine(caps)
     return caps
@@ -564,6 +652,11 @@ def _describe_machine(caps: dict) -> str:
     driver = f" on {caps['driver']}" if caps.get("driver") else ""
     firmware = f" {caps['firmware']}" if caps.get("firmware") else ""
     sentences = [f"{len(axes)}-axis grblHAL{firmware} controller{driver} ({names})."]
+
+    connection = caps.get("connection") or {}
+    if connection.get("port"):
+        serial_no = f", USB serial {connection['usb_serial']}" if connection.get("usb_serial") else ""
+        sentences.append(f"Connected on {connection['port']}{serial_no}.")
 
     homing = safety["homing_enabled"]
     if homing is False:
@@ -687,7 +780,10 @@ async def _read_state(link: GrblLink, timeout: float = 3.0) -> dict:
     """get_state()'s body, taking the link directly so it can be unit-tested against
     a fake transport."""
     if not link.connected:
-        return {"state": "Disconnected", "machine_position": None, "fields": {}}
+        state = {"state": "Disconnected", "machine_position": None, "fields": {}}
+        if _identity_error:
+            state["error"] = _identity_error
+        return state
     try:
         status = await link.request_status(timeout=timeout)
     except GrblLinkError as e:

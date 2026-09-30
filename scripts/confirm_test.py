@@ -49,8 +49,8 @@ async def main() -> int:
             await session.initialize()
             await session.call_tool("acquire_control", {})
 
-            state_before = await session.read_resource(AnyUrl("device://pico1/state"))
-            print("state before:", json.loads(state_before.contents[0].text)["state"])
+            state_before = json.loads((await session.read_resource(AnyUrl("device://pico1/state"))).contents[0].text)
+            print("state before:", state_before["state"], state_before["machine_position"])
 
             long_program = "\n".join(["G91"] + ["G1 X0.01 F300", "G1 X-0.01 F300"] * 15)  # 31 lines
             result = await session.call_tool("run_gcode_program", {"program": long_program})
@@ -63,7 +63,11 @@ async def main() -> int:
             state_after_preview = await session.read_resource(AnyUrl("device://pico1/state"))
             state_after_preview = json.loads(state_after_preview.contents[0].text)
             print("state after unconfirmed call:", state_after_preview["state"])
-            results["nothing_ran_without_confirm"] = state_after_preview["machine_position"] == [0.0, 0.0, 0.0]
+            # compared with where it started, not with 0,0,0: an earlier script (program_test
+            # cancels a job part-way) can leave the machine anywhere
+            results["nothing_ran_without_confirm"] = (
+                state_after_preview["machine_position"] == state_before["machine_position"]
+            )
 
             result = await session.call_tool(
                 "run_gcode_program", {"program": long_program, "confirm": True}

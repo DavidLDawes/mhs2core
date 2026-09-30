@@ -92,6 +92,36 @@ and the "per-axis limits" note above. If the controller is still moving when the
 starts, startup waits up to `MHS_STARTUP_IDLE_WAIT_S` (default 30) seconds for it to go
 Idle, instead of failing.
 
+### Several boards
+
+One server per board. Select each board by its USB serial rather than its COM number
+(Linux's `/dev/ttyACM*` order can change across reboots, and every grblHAL Pico shares
+one VID:PID):
+
+```
+set MHS_SERIAL_PORT=hwgrep://SER=04A8F0064465D11
+set MHS_DEVICE_ID=cnc-2
+set MHS_EXPECT_DRIVER=RP2350
+.venv\Scripts\mhs2core
+```
+
+- `MHS_SERIAL_PORT=hwgrep://<regex>` must match exactly one port. Matching none or
+  several is refused, listing the candidates. The port is resolved again on every
+  reconnect.
+- Real serial ports are opened exclusively, so two servers can't share one board.
+- `MHS_DEVICE_ID` must be lowercase letters, digits and `-` (`cnc`, `cnc-2`, `3d-camera`).
+- `MHS_EXPECT_DRIVER` (optional) is checked against `$I`'s `[DRIVER:...]` at startup and
+  after every reconnect, which catches a board flashed with the wrong image.
+
+The bench registry (`Controller/bench/boards.json`, or `MHS_BOARDS`) lists which board is
+which:
+
+- `python scripts/list_boards.py` shows the attached grblHAL boards (port, USB serial,
+  driver, registry id). It skips ports a server is using, and flags a wrong image or an
+  RP2350 A2 with `$18` pull-downs on.
+- `python scripts/mcp_config.py` prints the `mcpServers` config: one server per board
+  with a recorded serial, and the camera too, given `--revo-*` and `--scan-dir`.
+
 `MHS_PROGRAM_DIR` (unset by default, which disables the option) is the one directory
 `run_gcode_program(file=...)` may read from. File names are resolved inside it, and
 anything that resolves outside it (`..`, an absolute path elsewhere, a symlink pointing

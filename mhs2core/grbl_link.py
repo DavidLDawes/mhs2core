@@ -22,9 +22,10 @@ at any time, including while a line command is outstanding.
 This link also reconnects on its own if the controller disconnects - unplugged, a
 driver-triggered reset, or a deliberate `reboot()` (see `set_auto_report_interval()`) -
 retrying the same port with backoff until it comes back. Confirmed on hardware across
-several `$REBOOT` cycles that a Pico re-enumerates as the same COM port on a given PC,
-which is what makes "just keep retrying this port" a reasonable strategy rather than a
-port-discovery problem.
+several `$REBOOT` cycles that a Pico re-enumerates as the same COM port on a given PC.
+The port is resolved again on every (re)connect (`ports.resolve_port()`), so with
+`hwgrep://SER=<usb serial>` a board that comes back on a different port is found again,
+and a selector that matches several boards is refused rather than guessed.
 
 The byte transport underneath is a plain pyserial port with a dedicated reader thread
 (`_open_transport()`), not `pyserial-asyncio`. On Windows `pyserial-asyncio` polls the
@@ -43,6 +44,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 
 import serial
+
+from .ports import ResolvedPort, resolve_port
 
 BAUD = 115200  # ignored by native USB CDC, but the API wants one
 
@@ -144,8 +147,20 @@ class _SerialWriter:
         """write() already handed the bytes to the OS; nothing is buffered here."""
 
     def close(self) -> None:
-        self._end_stream()
-        if self._thread is not threading.current_thread():
+        """Stop the reader thread and let *it* close the port: it sees the stop flag
+        within READ_TIMEOUT_S and closes the port in its `finally`. Closing the port
+        from this thread while the reader is inside `read()` can free the handle's
+        overlapped-I/O state under it on Windows; a server refusing to start (close,
+        then exit straight away) crashed with an access violation once in ~25 runs
+        that way. Only if the thread doesn't finish in time is the port closed from
+        here, as before."""
+        self._stop.set()
+        if self._thread is threading.current_thread():
+            self._end_stream()
+            return
+        self._thread.join(timeout=10 * READ_TIMEOUT_S)
+        if self._thread.is_alive():
+            self._end_stream()  # unblocks a read() that ignores its timeout
             self._thread.join(timeout=1.0)
 
     def _end_stream(self) -> None:
@@ -160,13 +175,19 @@ async def _open_transport(url: str, baudrate: int) -> tuple[asyncio.StreamReader
     """Open `url` (a COM port, /dev/tty*, or any pyserial URL such as `socket://`)
     and start its reader thread. Returns the same (reader, writer) pair shape
     `serial_asyncio.open_serial_connection()` did, so GrblLink's protocol code is
-    unchanged. Raises if the port can't be opened, which the reconnect loop retries."""
+    unchanged. Raises if the port can't be opened, which the reconnect loop retries.
+
+    Real serial ports are opened exclusively: Windows always locks a COM port, but on
+    Linux/macOS a second process (another mhs2core, a script) could otherwise open the
+    same board and take this link's replies. pyserial URLs (`socket://`, `loop://`)
+    have no device to lock."""
     port = await asyncio.to_thread(
         serial.serial_for_url,
         url,
         baudrate=baudrate,
         timeout=READ_TIMEOUT_S,
         write_timeout=WRITE_TIMEOUT_S,
+        exclusive="://" not in url,
     )
     loop = asyncio.get_running_loop()
     reader = asyncio.StreamReader()
@@ -243,6 +264,8 @@ class GrblLink:
         self.connected = False
         self.latest_status: GrblStatus | None = None
         self.latest_alarm: str | None = None
+        # the port as last resolved: device opened, USB serial (for identity reporting)
+        self.resolved: ResolvedPort | None = None
 
     async def connect(self) -> None:
         """Open the connection. Raises if this first attempt fails - fail fast at
@@ -265,7 +288,11 @@ class GrblLink:
             self._writer.close()
 
     async def _open_once(self) -> None:
-        self._reader, self._writer = await _open_transport(url=self.port, baudrate=self.baud)
+        # resolved every time: raises (and so fails startup, or is retried by the
+        # supervisor) when a hwgrep:// selector matches no board or several
+        resolved = await asyncio.to_thread(resolve_port, self.port)
+        self._reader, self._writer = await _open_transport(url=resolved.device, baudrate=self.baud)
+        self.resolved = resolved
         self._reader_task = asyncio.create_task(self._reader_loop())
         self.connected = True
         if self._on_connection_change is not None:
