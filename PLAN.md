@@ -368,17 +368,30 @@ simulator restores default settings byte by byte on first boot, which in real-ti
 (`-t 1`, needed by `program_test`'s cancel check) made the server's startup `$$` fail with
 `error:7` - hence one seeded settings file copied into every instance.
 
-The `simulator` job's runner is pinned to `ubuntu-24.04`. When `ubuntu-latest` moved to
-26.04 (December 2026), the pinned Simulator stopped compiling with "conflicting types for
-'powf'" in `ngc_params.c` and `stepper2.c`. The cause is glibc, not GCC (GCC 15 on
-Debian's older glibc builds it fine): glibc 2.43 declares C23's `powr()` in `<math.h>`,
-and core's `real.h` defines `#define powr(a, b) powf(a, b)` (the float build) before
-`<math.h>` is included. The macro rewrites glibc's `double powr(double, double)`
-declaration into `double powf(double, double)`, which then clashes with the real `powf`.
-That's why GCC blames `real.h:50`, a line with no declaration on it. Reproduced in an
-`ubuntu:26.04` container; `#include <math.h>` at the top of `real.h` fixes it there.
-Upstream core master still has the bug. Unpinning the runner means first landing that
-fix in core (the fork), pointing the Simulator at it, and re-pinning `SIMULATOR_REF`.
+**The `ubuntu-26.04` build break (December 2026).** When `ubuntu-latest` moved to 26.04,
+the pinned Simulator stopped compiling with "conflicting types for 'powf'" in
+`ngc_params.c` and `stepper2.c`. The cause is glibc, not GCC (GCC 15 on Debian's older
+glibc builds it fine): glibc 2.43 declares C23's `powr()` in `<math.h>`, and core's
+`real.h` defines `#define powr(a, b) powf(a, b)` (the float build) before `<math.h>` is
+included. The macro rewrites glibc's `double powr(double, double)` declaration into
+`double powf(double, double)`, which then clashes with the real `powf`. That's why GCC
+blames `real.h:50`, a line with no declaration on it. CI was pinned to `ubuntu-24.04`
+(#19, #20) while it was fixed at the source:
+
+- **Core fork** (`DavidLDawes/core#22`, merged as `3b48adc`): `real.h` includes
+  `<math.h>` before its macros. The fork's `main` branched from upstream before `real.h`
+  existed, so the PR is based on a branch `upstream-d7aaee3` (exactly the upstream core the
+  Simulator used); the result is `d7aaee3` plus that one change.
+- **Simulator fork** (`DavidLDawes/Simulator#4`): the `src/grbl` submodule now points at the
+  core fork at `3b48adc`, not upstream grblHAL/core.
+- **Here:** `SIMULATOR_REF` re-pinned to that Simulator commit, and the job is back on
+  `ubuntu-latest`.
+
+Before CI, verified in an `ubuntu:26.04` container (GCC 15.2, glibc 2.43): unpatched, the
+build fails with CI's exact error; patched, it builds and `simulator_suite.sh` passes 7/7.
+Not fixed, because nothing here builds it: `-DREAL_IS_DOUBLE=1` fails with an unrelated
+error in `gcode.c` (`mc_cubic_b_spline` pointer types). Upstream core `master` still has
+the `real.h` bug.
 
 ### Plain-language machine description + manual bench work (item 20)
 
