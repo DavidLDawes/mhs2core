@@ -382,8 +382,8 @@ blames `real.h:50`, a line with no declaration on it. CI was pinned to `ubuntu-2
   `<math.h>` before its macros. The fork's `main` branched from upstream before `real.h`
   existed, so the PR is based on a branch `upstream-d7aaee3` (exactly the upstream core the
   Simulator used); the result is `d7aaee3` plus that one change.
-- **Simulator fork** (`DavidLDawes/Simulator#4`): the `src/grbl` submodule now points at the
-  core fork at `3b48adc`, not upstream grblHAL/core.
+- **Simulator fork** (`DavidLDawes/Simulator#4`, merged as `9f4dff8`): the `src/grbl`
+  submodule now points at the core fork at `3b48adc`, not upstream grblHAL/core.
 - **Here:** `SIMULATOR_REF` re-pinned to that Simulator commit, and the job is back on
   `ubuntu-latest`.
 
