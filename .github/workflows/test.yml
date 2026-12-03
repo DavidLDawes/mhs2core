@@ -38,7 +38,12 @@ jobs:
         run: pytest -v
 
   simulator:
-    runs-on: ubuntu-latest
+    # Pinned like SIMULATOR_REF, for the same reason: ubuntu-latest moving to 26.04
+    # (GCC 15) broke the build - the pinned core's real.h float math macros
+    # (`powr` -> `powf`) fail with "conflicting types for 'powf'". 24.04 ships GCC 13,
+    # which builds it. Bump on purpose, together with a Simulator/core ref that builds
+    # there (PLAN.md item 19).
+    runs-on: ubuntu-24.04
     env:
       # Pinned deliberately: the Simulator tracks grblHAL core via a submodule, so an
       # unpinned checkout could change firmware behavior under us between runs. Bump

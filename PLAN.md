@@ -368,6 +368,13 @@ simulator restores default settings byte by byte on first boot, which in real-ti
 (`-t 1`, needed by `program_test`'s cancel check) made the server's startup `$$` fail with
 `error:7` - hence one seeded settings file copied into every instance.
 
+The `simulator` job's runner is pinned to `ubuntu-24.04`. When `ubuntu-latest` moved to
+26.04 (GCC 15.2, December 2026), the pinned Simulator stopped compiling: core's `real.h`
+float build maps `powr` to `powf`, and GCC 15 reports "conflicting types for 'powf'" in
+`ngc_params.c` and `stepper2.c`. Nothing in this project changed; GCC 13.3 on 24.04 builds
+the same commit. Moving to a newer image means first fixing that in the core fork and
+re-pinning `SIMULATOR_REF`.
+
 ### Plain-language machine description + manual bench work (item 20)
 
 **`device://{id}/capabilities` now describes *this* machine**, not just the API (tool
