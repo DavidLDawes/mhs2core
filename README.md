@@ -5,6 +5,39 @@ grblHAL controller over USB serial. See `MHS-PROPOSAL.md` for the design this im
 (and its own §6 for how the finished build maps back onto that design) and `PLAN.md` for
 what's built, what was learned building it, and what's next.
 
+## Build and test locally
+
+```bash
+python -m venv .venv
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
+pip install -e ".[dev]"
+pytest -v                          # 160+ unit tests, no hardware needed
+```
+
+To run the hardware scripts against a simulated controller instead of a board, build the
+[grblHAL Simulator fork](https://github.com/DavidLDawes/Simulator) and point the suite at it
+(Linux/macOS):
+
+```bash
+git clone --recurse-submodules https://github.com/DavidLDawes/Simulator grblhal-simulator
+cmake -S grblhal-simulator -B grblhal-simulator/build
+cmake --build grblhal-simulator/build --target grblHAL_sim -j
+bash scripts/simulator_suite.sh grblhal-simulator/build/grblHAL_sim
+```
+
+## CI
+
+GitHub Actions ([`.github/workflows/test.yml`](.github/workflows/test.yml)) runs on every push
+to `main` and every pull request, as two parallel jobs:
+
+- **test**: installs the package on Python 3.12 and runs the unit suite with pytest.
+- **simulator**: checks out the grblHAL Simulator fork at a pinned commit, builds it with
+  CMake, then runs the hardware scripts (smoke, ownership, subscriptions, program streaming,
+  confirmation, limits and startup-while-moving) against it through
+  `scripts/simulator_suite.sh`. Real grblHAL firmware logic is exercised on every change
+  with no board attached; the few behaviors only real hardware has (reboot and reconnect,
+  aux pins, real timing) are still checked on the bench.
+
 Covers everything in `MHS-PROPOSAL.md`'s design against one grblHAL/RP2040 controller, plus
 one thing beyond it - per-axis position/velocity/acceleration limits, below:
 
