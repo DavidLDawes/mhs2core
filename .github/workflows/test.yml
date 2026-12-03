@@ -38,11 +38,11 @@ jobs:
         run: pytest -v
 
   simulator:
-    # Pinned like SIMULATOR_REF, for the same reason: ubuntu-latest moving to 26.04
-    # (GCC 15) broke the build - the pinned core's real.h float math macros
-    # (`powr` -> `powf`) fail with "conflicting types for 'powf'". 24.04 ships GCC 13,
-    # which builds it. Bump on purpose, together with a Simulator/core ref that builds
-    # there (PLAN.md item 19).
+    # Pinned like SIMULATOR_REF, for the same reason. ubuntu-26.04's glibc 2.43 declares
+    # C23's powr() in <math.h>; the pinned core's real.h defines a powr(a, b) macro
+    # (-> powf) before <math.h> is included, which rewrites glibc's declaration and
+    # fails with "conflicting types for 'powf'". 24.04 (glibc 2.39) has no powr().
+    # Unpin once SIMULATOR_REF's core has real.h fixed (PLAN.md item 19).
     runs-on: ubuntu-24.04
     env:
       # Pinned deliberately: the Simulator tracks grblHAL core via a submodule, so an

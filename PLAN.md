@@ -369,11 +369,16 @@ simulator restores default settings byte by byte on first boot, which in real-ti
 `error:7` - hence one seeded settings file copied into every instance.
 
 The `simulator` job's runner is pinned to `ubuntu-24.04`. When `ubuntu-latest` moved to
-26.04 (GCC 15.2, December 2026), the pinned Simulator stopped compiling: core's `real.h`
-float build maps `powr` to `powf`, and GCC 15 reports "conflicting types for 'powf'" in
-`ngc_params.c` and `stepper2.c`. Nothing in this project changed; GCC 13.3 on 24.04 builds
-the same commit. Moving to a newer image means first fixing that in the core fork and
-re-pinning `SIMULATOR_REF`.
+26.04 (December 2026), the pinned Simulator stopped compiling with "conflicting types for
+'powf'" in `ngc_params.c` and `stepper2.c`. The cause is glibc, not GCC (GCC 15 on
+Debian's older glibc builds it fine): glibc 2.43 declares C23's `powr()` in `<math.h>`,
+and core's `real.h` defines `#define powr(a, b) powf(a, b)` (the float build) before
+`<math.h>` is included. The macro rewrites glibc's `double powr(double, double)`
+declaration into `double powf(double, double)`, which then clashes with the real `powf`.
+That's why GCC blames `real.h:50`, a line with no declaration on it. Reproduced in an
+`ubuntu:26.04` container; `#include <math.h>` at the top of `real.h` fixes it there.
+Upstream core master still has the bug. Unpinning the runner means first landing that
+fix in core (the fork), pointing the Simulator at it, and re-pinning `SIMULATOR_REF`.
 
 ### Plain-language machine description + manual bench work (item 20)
 
