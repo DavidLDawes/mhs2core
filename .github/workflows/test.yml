@@ -49,11 +49,11 @@ jobs:
       # fork PR #1, PLAN.md item 21), a startup segfault (printBlock() reading the
       # planner from the wrong thread, fork PR #2) and a UART tx-enable race that could
       # strand output (fork PR #3) - both PLAN.md item 24.
-      # 2332270 = fork PR #4 on top of that: the core submodule moves to the
+      # 9f4dff8 = fork master after PR #4 merged: the core submodule moves to the
       # DavidLDawes/core fork at 3b48adc = d7aaee3 plus real.h including <math.h>
       # (core fork PR #22), without which glibc 2.43 (ubuntu-26.04) fails the build with
       # "conflicting types for 'powf'" (PLAN.md item 19).
-      SIMULATOR_REF: 2332270cc38296f581222efb30a76d868152a75d
+      SIMULATOR_REF: 9f4dff8f8b0da79f1cc1e5c55ed8b4062e68054b
     steps:
       - uses: actions/checkout@v4
 
