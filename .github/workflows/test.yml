@@ -38,7 +38,12 @@ jobs:
         run: pytest -v
 
   simulator:
-    runs-on: ubuntu-latest
+    # Pinned like SIMULATOR_REF, for the same reason. ubuntu-26.04's glibc 2.43 declares
+    # C23's powr() in <math.h>; the pinned core's real.h defines a powr(a, b) macro
+    # (-> powf) before <math.h> is included, which rewrites glibc's declaration and
+    # fails with "conflicting types for 'powf'". 24.04 (glibc 2.39) has no powr().
+    # Unpin once SIMULATOR_REF's core has real.h fixed (PLAN.md item 19).
+    runs-on: ubuntu-24.04
     env:
       # Pinned deliberately: the Simulator tracks grblHAL core via a submodule, so an
       # unpinned checkout could change firmware behavior under us between runs. Bump
