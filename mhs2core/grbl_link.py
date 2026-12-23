@@ -26,6 +26,11 @@ reply when it comes, and sends no other line until then. A reset is the exceptio
 drops the interrupted line without ever answering it (`if(ABORTED) break;`, protocol.c)
 and prints its welcome banner, which is what ends the wait here.
 
+A stop also has to stop what hasn't been sent yet. A line can be waiting its turn behind
+another, or be the next step of an operation that sends several, and grblHAL accepts motion
+again right after a reset. So `interruptions` counts resets and disconnects, and a line
+belonging to something that began before the latest one is refused (PLAN.md item 32).
+
 This link also reconnects on its own if the controller disconnects - unplugged, a
 driver-triggered reset, or a deliberate `reboot()` (see `set_auto_report_interval()`) -
 retrying the same port with backoff until it comes back. Confirmed on hardware across
@@ -294,6 +299,7 @@ class GrblLink:
         self._current: _Command | None = None
         self._reset_timer: asyncio.TimerHandle | None = None
         self._reset_sent = False  # ctrl-X sent, its banner not seen yet
+        self.interruptions = 0  # resets and disconnects; see the module docstring
         self._opened_at = 0.0
         self._status_waiters: list[asyncio.Future[GrblStatus]] = []
         self.connected = False
@@ -363,6 +369,7 @@ class GrblLink:
 
     def _mark_disconnected(self) -> None:
         self.connected = False
+        self.interruptions += 1
         self._writer = None
         self._pending_lines = []
         self._fail_waiters(GrblLinkError("disconnected"))
@@ -412,7 +419,10 @@ class GrblLink:
             output, self._pending_lines = self._pending_lines, []
             self._deliver(output, line)
             return
+        was_ours = self._reset_sent  # counted when it was sent
         was_reset = bool(_BANNER_RE.match(line)) and self._banner_means_reset()
+        if was_reset and not was_ours:
+            self.interruptions += 1
         if self._current is not None and not self._current.answered:
             # After a reset the line in flight is never answered - unless it reached the
             # controller just after the reset, and its reply is still coming. So give it
@@ -458,17 +468,23 @@ class GrblLink:
         self._deliver([], _RESET_REPLY)
 
     @contextlib.asynccontextmanager
-    async def _exchange(self, line: str, deadline: float) -> AsyncIterator[_Command]:
+    async def _exchange(self, line: str, deadline: float, since: int | None = None) -> AsyncIterator[_Command]:
         """Hold the line channel for one command: write `line`, yield it for its caller to
         await replies on, and on the way out - however that happens, including
-        cancellation - keep track of a reply that is still owed."""
+        cancellation - keep track of a reply that is still owed. Refuses the line if there
+        has been an interruption after `since` (default: from now on)."""
         line = line.rstrip("\r\n")
         if "\n" in line or "\r" in line:
             # Each line gets its own reply, so a second one would go to the next command -
             # and it would skip whatever was checked about the first.
             raise ValueError("one line at a time: the text contains a line break")
+        since = self.interruptions if since is None else since
         async with self._cmd_lock:
             await self._wait_for_owed_reply(line, deadline)
+            if self.interruptions != since:
+                raise GrblLinkError(
+                    f"{line!r} was not sent: the controller was reset or disconnected after this began"
+                )
             if not self.connected or self._writer is None:
                 raise GrblLinkError("not connected")
             cmd = self._current = _Command(line)
@@ -501,17 +517,20 @@ class GrblLink:
                 fut.set_exception(exc)
         self._status_waiters = []
 
-    async def send_command(self, line: str, timeout: float = 30.0) -> list[str]:
+    async def send_command(self, line: str, timeout: float = 30.0, since: int | None = None) -> list[str]:
         """Send one line command, wait for its ok/error, return the lines before it.
 
         Raises GrblLinkError if there's no reply within `timeout`. That doesn't stop the
         controller, which may well still be executing the line; until it answers, later
         calls wait and then fail without sending anything (see the module docstring).
+
+        An operation that takes several lines passes the `interruptions` it started with as
+        `since`, so a stop anywhere in between ends it.
         """
         if not self.connected or self._writer is None:
             raise GrblLinkError("not connected")
         loop = asyncio.get_running_loop()
-        async with self._exchange(line, loop.time() + timeout) as cmd:
+        async with self._exchange(line, loop.time() + timeout, since) as cmd:
             await self._writer.drain()
             try:
                 output, reply = await asyncio.wait_for(cmd.replies.get(), timeout)
@@ -537,6 +556,7 @@ class GrblLink:
             ) from None
         if name == "reset":
             self._reset_sent = True
+            self.interruptions += 1
         self._writer.write(data)
         await self._writer.drain()
 

@@ -35,7 +35,7 @@ to `main` and every pull request, as two parallel jobs:
 - **test**: installs the package on Python 3.12 and runs the unit suite with pytest.
 - **simulator**: checks out the grblHAL Simulator fork at a pinned commit, builds it with
   CMake, then runs the hardware scripts (smoke, ownership, subscriptions, program streaming,
-  confirmation, limits, startup-while-moving and late replies) against it through
+  confirmation, limits, startup-while-moving, late replies and stopping) against it through
   `scripts/simulator_suite.sh`. Real grblHAL firmware logic is exercised on every change
   with no board attached; the few behaviors only real hardware has (reboot and reconnect,
   aux pins, real timing) are still checked on the bench.
@@ -313,14 +313,21 @@ moves, and takes about 45 s:
 .venv\Scripts\python scripts/late_reply_test.py COM6
 ```
 
+`scripts/stop_test.py` verifies that an emergency stop also stops what was still waiting to be sent.
+It moves X by 1 mm and back:
+
+```
+.venv\Scripts\python scripts/stop_test.py COM6
+```
+
 ## Running the hardware scripts against grblHAL/Simulator
 
 [grblHAL/Simulator](https://github.com/grblHAL/Simulator) compiles the real grblHAL core
 into a host program and can serve it over TCP. Every script above accepts a
 `socket://host:port` URL in place of a serial port, and `scripts/simulator_suite.sh` runs
-the eight that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
+the nine that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
 `program`, `confirm`, `limits`, `startup_while_moving`,
-`late_reply`) against it. Each script gets its own
+`late_reply`, `stop`) against it. Each script gets its own
 fresh simulator. CI runs this on every push and PR against a pinned commit of the
 [DavidLDawes/Simulator](https://github.com/DavidLDawes/Simulator) fork, which carries fixes
 upstream doesn't have yet: lost status replies, a startup segfault, and a UART race (see

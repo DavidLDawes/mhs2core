@@ -6,7 +6,7 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-12-23 (items 26-28 and 31 done; 29-30 planned toward the real MHS - see
+Last updated 2026-12-23 (items 26-28, 31 and 32 done; 29-30 planned toward the real MHS - see
 `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
@@ -29,7 +29,7 @@ Last updated 2026-12-23 (items 26-28 and 31 done; 29-30 planned toward the real 
 | 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (138 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
-| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now eight) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
+| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now nine) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
@@ -41,6 +41,7 @@ Last updated 2026-12-23 (items 26-28 and 31 done; 29-30 planned toward the real 
 | 28 | Shared operations layer, so every front end goes through the same safety checks | **done** (`operations.py`), unit-tested + all scripts on the simulator and the Pico 2 |
 | 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, next |
 | 30 | Conform to the real MHS spec | **blocked**: not published |
+| 32 | Bug: after an emergency stop, a queued move still ran, and a program could carry on | **done**, unit-tested + `stop_test.py` on the simulator and the Pico 2 |
 | 31 | Bug: moves can get past `MHS_LIMITS_CONFIG` (work offsets, inches, a `$110` already above the ceiling) | **done**, unit-tested + `limits_test.py` on the simulator and the Pico 2 |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
@@ -925,6 +926,22 @@ The safety helpers moved unedited (compared as syntax trees). Behaviour that did
 **Verified:** unit tests on Python 3.10 too, the simulator suite, and all ten `*_test.py`
 scripts on the Pico 2 (no motors attached).
 
+### An emergency stop left queued work alive (item 32)
+
+Found while checking what item 29 could rely on, and reproduced on the Pico 2. grblHAL accepts motion
+again right after a reset, so whatever mhs2core sent next was carried out:
+- a move waiting behind another line (a dwell, here) ran after the stop that killed that line;
+- a program whose stop landed between two lines carried on to the end and said "completed".
+
+A stop during motion usually hid this, because grblHAL then goes into Alarm and refuses G-code.
+
+`GrblLink.interruptions` now counts resets, ours or the board's own, and disconnects. A line belonging to
+something that began before the latest one is refused. Programs, `move_axis` and `jog` note the count
+before their first exchange. NaN as a target is also refused here now; before, only grblHAL rejected it.
+
+**Verified:** `stop_test.py` fails on the old code and passes on the new, on the Pico 2. It also passes on
+the simulator. The program case is unit-tested, and was reproduced and re-checked on the Pico 2 by hand.
+
 ## What's next
 
 ### Toward the real MHS (items 26-30)
@@ -935,7 +952,7 @@ results of running Arm's Device Connect. In short: the spec isn't public, so com
 isn't possible yet. Device Connect is the one real component that is, and it can be
 targeted now.
 
-Next: 29. Items 26, 27, 28 and 31 are done.
+Next: 29. Items 26, 27, 28, 31 and 32 are done.
 
 **26. Late replies: done** - see its section above.
 

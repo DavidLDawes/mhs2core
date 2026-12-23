@@ -713,6 +713,45 @@ async def test_reset_ends_the_wait_for_a_reply_that_will_never_come(linked, monk
 
 
 @pytest.mark.asyncio
+async def test_a_reset_also_stops_lines_that_were_waiting_their_turn(linked, monkeypatch):
+    """Regression test for PLAN.md item 32, seen on a Pico 2: a move queued behind a dwell
+    ran after the emergency stop that killed the dwell."""
+    monkeypatch.setattr("mhs2core.grbl_link.RESET_GRACE_S", 0.02)
+    link, transport = linked
+    dwell = asyncio.create_task(link.send_command("G4 P3"))
+    await asyncio.sleep(0)
+    move = asyncio.create_task(link.send_command("G0 X2"))
+    await asyncio.sleep(0)
+    await link.send_realtime("reset")
+    transport.feed(BANNER)
+    results = await asyncio.wait_for(asyncio.gather(dwell, move, return_exceptions=True), 1)
+    assert all(isinstance(r, GrblLinkError) for r in results)
+    assert b"G0 X2\n" not in transport.written
+    transport.answer_writes(["ok"])
+    assert await link.send_command("$X", timeout=1) == []  # new work isn't affected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["our reset", "its own reset", "disconnect"])
+async def test_an_interruption_ends_what_began_before_it(linked, monkeypatch, how):
+    monkeypatch.setattr("mhs2core.grbl_link.GREETING_S", 0)
+    link, transport = linked
+    since = link.interruptions
+    if how == "our reset":
+        await link.send_realtime("reset")
+        transport.feed(BANNER)
+    elif how == "its own reset":
+        transport.feed(BANNER)
+    else:
+        link._mark_disconnected()
+        link.connected, link._writer = True, transport  # as if reconnected since
+    await asyncio.sleep(0.01)
+    assert link.interruptions == since + 1  # a reset and its banner count once
+    with pytest.raises(GrblLinkError, match="was not sent"):
+        await link.send_command("G0 X2", since=since)
+
+
+@pytest.mark.asyncio
 async def test_reset_clears_a_reply_owed_from_before_it(linked, monkeypatch):
     monkeypatch.setattr("mhs2core.grbl_link.RESET_GRACE_S", 0.02)
     link, transport = linked
@@ -720,6 +759,7 @@ async def test_reset_clears_a_reply_owed_from_before_it(linked, monkeypatch):
         await link.send_command("$H", timeout=0.02)
     monkeypatch.setattr("mhs2core.grbl_link.GREETING_S", 0)  # e.g. the board's reset button
     transport.feed(BANNER)
+    await asyncio.sleep(0.01)  # a line already waiting when the banner arrives is refused instead
     transport.answer_writes(["ok"])
     assert await link.send_command("$X", timeout=1) == []
 
