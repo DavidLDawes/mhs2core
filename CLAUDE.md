@@ -23,7 +23,7 @@ don't treat the community "OpenMHS" repos as the standard.
 
 ## Architecture
 
-Ten files, one responsibility each:
+Eleven files, one responsibility each:
 
 - **`mhs2core/grbl_link.py`** - the transport. `GrblLink` is a long-lived asyncio
   connection to one controller, multiplexing three kinds of traffic on one serial port:
@@ -73,6 +73,10 @@ Ten files, one responsibility each:
 - **`mhs2core/server.py`** - the MCP front end: turns resources and tools into `Machine`
   calls, and keeps what is MCP's own (URIs, `resources/subscribe` sessions, progress
   notifications, the docstrings agents read). Unit-tested (`tests/test_server.py`).
+- **`mhs2core/device_connect.py`** - the experimental second front end, for Arm's Device Connect
+  (optional extra, Python 3.11+). Runs instead of the MCP server. Its module docstring holds the
+  reasons for its shape. Unit-tested (`tests/test_device_connect.py`, partly over a real
+  connection), and `scripts/device_connect_test.py` measures its stop.
 
 ## Conventions
 
@@ -141,6 +145,9 @@ Ten files, one responsibility each:
   refuses a line if `GrblLink.interruptions` changed since its operation began. An operation in
   `operations.py` that sends several lines has to note `interruptions` first and pass it as
   `since=` with the line that moves something. `scripts/stop_test.py` checks it.
+- **In `device_connect.py`, a call never waits for the controller except through `_run()`**, so
+  that a stop is never stuck behind one. `device-connect-edge` is pinned exactly because two of
+  its private methods are overridden; on an upgrade, run `scripts/device_connect_test.py`.
 - Scope honestly. `home`'s selective-axis support and the `.../state` subscribe path are
   deliberately thinner than the full design in `MHS-PROPOSAL.md` - each says so in its own
   docstring, with a pointer to what's deferred and why. `capabilities` documents the one
@@ -260,8 +267,8 @@ Ten files, one responsibility each:
   test that logic, only `scripts/*.py` below do, for confirming the real firmware's
   actual behavior rather than this project's own code.
 - `scripts/*.py` take a port argument: `COM6` for the Pico, or `socket://127.0.0.1:<port>`
-  for grblHAL/Simulator. Nine of them (`smoke`, `ownership`, `subscribe`, `program`,
-  `confirm`, `limits`, `startup_while_moving`, `late_reply`, `stop`) also run against a pinned Simulator in CI via
+  for grblHAL/Simulator. Ten of them (`smoke`, `ownership`, `subscribe`, `program`,
+  `confirm`, `limits`, `startup_while_moving`, `late_reply`, `stop`, `device_connect`) also run against a pinned Simulator in CI via
   `scripts/simulator_suite.sh` (Linux/macOS/Docker; see its header for the flags and
   gotchas). A simulator pass is **not** a hardware pass: `reconnect_test.py` and
   `native_autoreport_test.py` can only pass on the Pico (the Simulator can't reboot), and

@@ -6,7 +6,7 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-12-23 (items 26-28, 31 and 32 done; 29-30 planned toward the real MHS - see
+Last updated 2026-12-23 (items 26-29, 31 and 32 done; 30 waits for the real MHS spec - see
 `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
@@ -29,7 +29,7 @@ Last updated 2026-12-23 (items 26-28, 31 and 32 done; 29-30 planned toward the r
 | 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (138 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
-| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now nine) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
+| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now ten) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
@@ -39,7 +39,7 @@ Last updated 2026-12-23 (items 26-28, 31 and 32 done; 29-30 planned toward the r
 | 26 | Bug: a command whose caller stopped waiting (timeout, client cancel) left its reply for the next command; a reset mid-command held the link for 30 s | **done**, unit-tested + verified on the Pico 2 and the simulator (`late_reply_test.py`) |
 | 27 | Reference document plus operator notes, matching MHS's public "reference file" and "tags" | **done** (`reference.py`), unit-tested + read through a real client on the Pico 2 and the simulator |
 | 28 | Shared operations layer, so every front end goes through the same safety checks | **done** (`operations.py`), unit-tested + all scripts on the simulator and the Pico 2 |
-| 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, next |
+| 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **done**, experimental (`device_connect.py`), unit-tested + `device_connect_test.py` on the simulator and the Pico 2 |
 | 30 | Conform to the real MHS spec | **blocked**: not published |
 | 32 | Bug: after an emergency stop, a queued move still ran, and a program could carry on | **done**, unit-tested + `stop_test.py` on the simulator and the Pico 2 |
 | 31 | Bug: moves can get past `MHS_LIMITS_CONFIG` (work offsets, inches, a `$110` already above the ceiling) | **done**, unit-tested + `limits_test.py` on the simulator and the Pico 2 |
@@ -942,6 +942,37 @@ before their first exchange. NaN as a target is also refused here now; before, o
 **Verified:** `stop_test.py` fails on the old code and passes on the new, on the Pico 2. It also passes on
 the simulator. The program case is unit-tested, and was reproduced and re-checked on the Pico 2 by hand.
 
+### Device Connect front end (item 29)
+
+`device_connect.py` offers every MCP tool, and the resources as `get_...` functions, to Arm's Device
+Connect. All the rules still come from `operations.py`. It is experimental: only one version (0.2.5) and
+only this computer were tried.
+
+**The stop was the open question, and it matches MCP.** Through Arm's MCP bridge on the Pico 2, five each:
+
+| Stop while | Device Connect, median (worst) | mhs2core over MCP |
+|---|---|---|
+| idle | 3 ms (4) | 4 ms (9) |
+| holding a dwell | 4 ms (4) | 5 ms (6) |
+| running a program | 3 ms (12) | 5 ms (8) |
+| 20 other calls were just made | 27 ms (41) | 38 ms (43) |
+
+Making long calls into jobs wasn't enough. Their runtime also works through short calls one by one, and the
+simulator, which answers more slowly than the Pico, took 0.6-0.8 s to get to a stop behind 20 of them. So
+each call now runs as its own task, and a second call that needs the controller is refused, not queued.
+
+**Found in Device Connect 0.2.5, each handled or avoided here:**
+- Broadcasts can carry a time to run at, so a move could start after a later stop. Not accepted. With
+  the override removed, one did move the axis.
+- Its log includes the arguments and results of calls, so control tokens too. Turned down.
+- Only a docstring's first line reaches the agent. That cut off warnings such as "NOT checked
+  against the configured limits"; full descriptions are now passed.
+- Its LAN mode repeats an unanswered request up to three times, which for a relative move would be three
+  moves (from reading the code). Running our own router on 127.0.0.1 avoids that mode.
+- Zenoh shares a port that is already in use, on Windows, without an error. Startup checks first.
+
+**Not done:** access from other computers, which needs their authenticated setup.
+
 ## What's next
 
 ### Toward the real MHS (items 26-30)
@@ -952,7 +983,7 @@ results of running Arm's Device Connect. In short: the spec isn't public, so com
 isn't possible yet. Device Connect is the one real component that is, and it can be
 targeted now.
 
-Next: 29. Items 26, 27, 28, 31 and 32 are done.
+Items 26-29, 31 and 32 are done. What remains, 30, waits for the spec.
 
 **26. Late replies: done** - see its section above.
 
@@ -960,26 +991,7 @@ Next: 29. Items 26, 27, 28, 31 and 32 are done.
 
 **28. Shared operations layer: done** - see its section above.
 
-**29. Device Connect front end (experimental).** A separate entry point that runs the shared
-layer as a Device Connect driver, in an optional extra (it needs Python 3.11 or newer; the
-core package supports 3.10). Only one process can hold the serial port, so it runs instead of
-the MCP server, and agents reach it through Arm's MCP bridge. It also gives scripts a way to
-drive the machine with our safeguards in force. Requirements, each from a test or from
-reading their code:
-- **No call may block.** Their runtime handles one command at a time per device, so a stop
-  waits behind whatever is running (5.5 s in the test). Homing and programs must return a job
-  id at once and report completion as an event. So must single lines and moves: `ok` is
-  delayed when the planner is full, and by a dwell (`G4`).
-- **Measure stop latency while busy, on the simulator and then the Pico, before calling it
-  usable.** If it can't match the MCP server's, say so in the docs or don't ship it.
-- **Localhost only by default.** Their default is LAN discovery, and in insecure mode
-  anyone on the network can call the device. Anything wider needs their authenticated setup and
-  an explicit setting.
-- **Don't base ownership on the caller id.** It comes from the message. Use a token
-  returned by `acquire_control`.
-- **Put ranges and allowed values in the descriptions**, since the generated schema drops
-  them, and validate every argument in the driver.
-- Pin the version: it's a 0.x beta that is already deprecating its first API.
+**29. Device Connect front end: done, experimental** - see its section above.
 
 **30. Conform to the published spec.** Nothing to do until it exists. When it does:
 compare it with `MHS-PUBLIC.md`'s "Not published" list, then remap item 27's document and
@@ -1011,7 +1023,7 @@ hardening nobody's hit a concrete need for yet:
 - **Genuinely new scope** (`MHS-PROPOSAL.md` §4 uncertainties 2, 5, 6, all still
   unresolved by design, not by oversight - see its §6): multi-device support, a
   generalized cross-hardware-class capability-manifest schema, SSE/HTTP transport for
-  remote clients (item 29 would be the first network path), `jobs/{job_id}` as a true subscribed resource (currently poll +
+  remote clients (item 29's front end only serves this computer), `jobs/{job_id}` as a true subscribed resource (currently poll +
   `progressToken` only), and notification-cadence coalescing if auto-report ever needs
   to run faster than what's been used on the bench so far.
 - **Small hardening**: pruning `_jobs`/`_subscribers` for a long-lived deployment

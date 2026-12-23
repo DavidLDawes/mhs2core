@@ -21,7 +21,8 @@
 # needs a dwell-padded job still running when the cancel arrives),
 # startup_while_moving_test (needs the controller still in Run when the server starts)
 # late_reply_test (its dwells have to outlast a cancel, a reset and a timeout), and stop_test
-# (stops a dwell that is still running).
+# and device_connect_test (stop a dwell or a program that is still running).
+# device_connect_test also needs the device-connect extra and Arm's agent tools; see its header.
 # startup_while_moving_test was left out of the default list at first: upstream
 # grblHAL/Simulator silently drops ~1.6% of `?` status requests during motion (its
 # "atomic" flag helpers weren't atomic across its two threads), which failed it 4 of
@@ -39,7 +40,7 @@ shift
 SIM="$(cd "$(dirname "$SIM")" && pwd)/$(basename "$SIM")"
 SCRIPTS=("$@")
 if [ ${#SCRIPTS[@]} -eq 0 ]; then
-    SCRIPTS=(smoke_test ownership_test subscribe_test program_test confirm_test limits_test startup_while_moving_test late_reply_test stop_test)
+    SCRIPTS=(smoke_test ownership_test subscribe_test program_test confirm_test limits_test startup_while_moving_test late_reply_test stop_test device_connect_test)
 fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -104,7 +105,7 @@ fi
 for name in "${SCRIPTS[@]}"; do
     PORT=$((PORT + 1))
     TIME_FACTOR=0
-    case "$name" in limits_test|program_test|startup_while_moving_test|late_reply_test|stop_test) TIME_FACTOR=1 ;; esac
+    case "$name" in limits_test|program_test|startup_while_moving_test|late_reply_test|stop_test|device_connect_test) TIME_FACTOR=1 ;; esac
     WORK="$(mktemp -d)"
     cp "$SEED/EEPROM.DAT" "$WORK/EEPROM.DAT"
     ready=0

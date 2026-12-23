@@ -32,7 +32,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install
-        run: pip install -e ".[dev]"
+        run: pip install -e ".[dev,device-connect]"
 
       - name: Test
         run: pytest -v
@@ -74,7 +74,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install
-        run: pip install -e .
+        run: pip install -e ".[device-connect]" "device-connect-agent-tools[mcp]==0.2.5"
 
       - name: Hardware scripts against the simulator
         run: bash scripts/simulator_suite.sh grblhal-simulator/build/grblHAL_sim

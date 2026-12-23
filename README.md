@@ -35,7 +35,7 @@ to `main` and every pull request, as two parallel jobs:
 - **test**: installs the package on Python 3.12 and runs the unit suite with pytest.
 - **simulator**: checks out the grblHAL Simulator fork at a pinned commit, builds it with
   CMake, then runs the hardware scripts (smoke, ownership, subscriptions, program streaming,
-  confirmation, limits, startup-while-moving, late replies and stopping) against it through
+  confirmation, limits, startup-while-moving, late replies, stopping and Device Connect) against it through
   `scripts/simulator_suite.sh`. Real grblHAL firmware logic is exercised on every change
   with no board attached; the few behaviors only real hardware has (reboot and reconnect,
   aux pins, real timing) are still checked on the bench.
@@ -184,6 +184,45 @@ anything that resolves outside it (`..`, an absolute path elsewhere, a symlink p
 out) is refused, so an agent can't use the tool to read other files on the PC.
 `MHS_PROGRAM_MAX_BYTES` (default 10 MB) caps the file size.
 
+## Device Connect (experimental)
+
+A second way in, for programs that use Arm's [Device Connect](https://github.com/arm/device-connect),
+the public component Arm says its Model Hardware Standard builds on. This doesn't make mhs2core an
+MHS driver: that standard isn't published (see `MHS-PUBLIC.md`). It needs Python 3.11 or newer:
+
+```
+.venv\Scripts\pip install -e ".[device-connect]"
+set MHS_SERIAL_PORT=COM6
+.venv\Scripts\mhs2core-device-connect
+```
+
+It runs **instead of** the MCP server, because only one program can hold the serial port. It takes
+the same `MHS_*` settings and applies the same limits, confirmation and control rules. The functions
+have the names of the MCP tools, and `get_...` for the resources.
+
+Agents reach it through Arm's MCP bridge (`pip install "device-connect-agent-tools[mcp]==0.2.5"`, then
+`python -m device_connect_agent_tools.mcp` as the MCP server). Scripts can call it directly, with the
+safeguards still in force:
+
+```python
+from device_connect_agent_tools import connect, disconnect, invoke
+
+connect()
+print(invoke("device(pico1).function(move_axis)", {"axis": "X", "target": 1.0}))
+disconnect()
+```
+
+Both need `MESSAGING_URLS=tcp/127.0.0.1:7447` and `DEVICE_CONNECT_DISCOVERY_MODE=d2d` in their environment.
+
+- **Only this computer can reach it**, but any program on it can: there is no login. Use one port per
+  board (`MHS_DC_PORT`, default 7447).
+- **A call that takes over 0.1 s returns a `job_id`**, and `job_finished` announces the end. Until then,
+  other calls that need the controller are refused. Reading the state and stopping always work.
+- **`acquire_control` returns a token** to pass as `control_token`.
+- Broadcasts are not accepted, because they can schedule a move for later.
+
+`scripts/device_connect_test.py` checks all this and measures how fast a stop gets through.
+
 ## Manual bench work
 
 To call tools and read resources by hand, run the server under the
@@ -320,14 +359,22 @@ It moves X by 1 mm and back:
 .venv\Scripts\python scripts/stop_test.py COM6
 ```
 
+`scripts/device_connect_test.py` drives the Device Connect front end through Arm's MCP bridge. It moves X
+within 0-20 mm of machine position, and X has to start in that range:
+
+```
+.venv\Scripts\pip install -e ".[device-connect]" "device-connect-agent-tools[mcp]==0.2.5"
+.venv\Scripts\python scripts/device_connect_test.py COM6
+```
+
 ## Running the hardware scripts against grblHAL/Simulator
 
 [grblHAL/Simulator](https://github.com/grblHAL/Simulator) compiles the real grblHAL core
 into a host program and can serve it over TCP. Every script above accepts a
 `socket://host:port` URL in place of a serial port, and `scripts/simulator_suite.sh` runs
-the nine that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
+the ten that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
 `program`, `confirm`, `limits`, `startup_while_moving`,
-`late_reply`, `stop`) against it. Each script gets its own
+`late_reply`, `stop`, `device_connect`) against it. The last one needs the packages above. Each script gets its own
 fresh simulator. CI runs this on every push and PR against a pinned commit of the
 [DavidLDawes/Simulator](https://github.com/DavidLDawes/Simulator) fork, which carries fixes
 upstream doesn't have yet: lost status replies, a startup segfault, and a UART race (see
