@@ -6,8 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-12-22 (items 26 and 27 done; item 31, gaps in the configured limits, found
-and not yet fixed; 28-30 planned toward the real MHS - see `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
+Last updated 2026-12-22 (items 26, 27 and 31 done; 28-30 planned toward the real MHS - see
+`MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
 |---|---|---|
@@ -41,7 +41,7 @@ and not yet fixed; 28-30 planned toward the real MHS - see `MHS-PUBLIC.md`). The
 | 28 | Shared operations layer, so every front end goes through the same safety checks | **planned**, needed by 29 |
 | 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, after 28 |
 | 30 | Conform to the real MHS spec | **blocked**: not published |
-| 31 | Bug: moves can get past `MHS_LIMITS_CONFIG` (work offsets, inches, a `$110` already above the ceiling) | **open, do next** - reproduced on the simulator |
+| 31 | Bug: moves can get past `MHS_LIMITS_CONFIG` (work offsets, inches, a `$110` already above the ceiling) | **done**, unit-tested + `limits_test.py` on the simulator and the Pico 2 |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -841,26 +841,61 @@ Like `capabilities`, it needs `$$`, so it can't be read while the machine is mov
 (`error:8`). `mcp_config.py` doesn't set `MHS_OPERATOR_NOTES` yet: that needs a new field in
 the bench registry, whose format is defined in the Controller repo.
 
-### Gaps in the configured limits (item 31, open)
+### Gaps in the configured limits (item 31)
 
-Writing down who enforces what meant checking it. With X limited to 0-20 mm and 200 mm/min, on
-the simulator, through the real server:
+Writing down who enforces what (item 27) meant checking it. With X limited to 0-20 mm and
+200 mm/min, on the simulator, through the real server:
 
-| Situation | Result |
+| Situation | Before |
 |---|---|
-| `$110` already 500 (nothing lowers it at startup) | a rapid ran at 500 mm/min |
+| `$110` already 500 | a rapid ran at 500 mm/min |
 | `G92 X0` sent at 15 mm, then `move_axis` to 18 | machine at 33 mm |
-| `G20` (inches) active, then `move_axis` to 1.5 | machine at 38.1 mm |
-| `G20` active, then `jog` by 1.5 | machine at 38.1 mm |
+| `G20` (inches) active, then `move_axis` to 1.5, or `jog` by 1.5 | machine at 38.1 mm |
+| `$RST=$`, `$ 110=9999`, `$110=9999;x` | the ceiling was gone |
 
-- The position check compares an absolute target with the limit as if it were a machine
-  position in mm. G-code targets are work coordinates in the current units.
-- The speed and acceleration ceilings only apply to *new* setting writes and to `feed_rate`.
+**Position.** The range means machine coordinates in mm: a clamp doesn't move with `G54`.
+`move_axis` still takes work coordinates, but on a limited axis the server reads the active
+offset (`$G`, `$#`), works out the machine position, checks it and sends **that same number**
+with `G21 G90 G53`. A wrong or changed offset can then make a move land in the wrong place, but
+not outside the range. What can't be checked is refused:
+- `G51` scaling, which core applies even under `G53`, and a rotated coordinate system;
+- a relative move or jog on a limited axis while the machine isn't Idle. It starts from the end
+  of the last queued move, which grblHAL doesn't report. `G4 P0` covers a move accepted but not
+  yet started.
 
-The reference and the generated `description` now say so. To decide when fixing: whether limits
-mean machine coordinates (they should: a clamp doesn't move with `G54`), whether `move_axis`
-should always mean mm, and whether startup should lower settings above their ceiling (a write to
-the board's flash) or refuse to start.
+`move_axis` and `jog` are now always in mm, with or without limits.
+
+**Speed and acceleration.** Startup is refused if `$110+`/`$120+` is above its ceiling, or if
+`$13` (report in inches) is on. The same check runs after every reconnect. Refusing was chosen
+over lowering the setting, which would rewrite the board's flash unasked. `$` writes are read the
+way core reads them, and `$RST` (except `$RST=#`) and `$13=1` are refused while limits are set.
+
+**Also found and fixed:**
+- A startup that failed for any reason, the driver mismatch included, left the process running
+  and never logged why: the SDK's thread was still blocked on stdin. A client just waited.
+  `_lifespan()` now logs the reason and ends the process, in about a second.
+- A line break inside one command sent two lines, the second unchecked and its reply owed to
+  nobody. `_exchange()` refuses it.
+
+- Refusing `$RST` made a program containing it stop partway and stay "running" forever.
+  Programs are now checked whole before the first line is sent, and any error ends the job.
+
+**Worth knowing about grblHAL:** after any line fails, every later G-code line gets that same
+error back until a `$` command succeeds (`gc_state.last_error`, protocol.c).
+
+**Verified:** `limits_test.py` was rewritten around the table above; the whole suite passes on
+the simulator, and `limits_test.py` plus the nine other `*_test.py` scripts pass on the Pico 2
+(no motors attached: positions are the controller's own count). There, a rapid peaked at exactly
+200 mm/min, and 10 of 10 refused starts exited cleanly. The rotation check is unit-tested only,
+because neither build supports rotation.
+
+**A simulator quirk found on the way:** at unlimited speed (`-t 0`) `limits_test` failed often. The
+rapid could finish before its speed was sampled, and in 10 of 80 runs under load the simulator
+went Idle 0.01-0.06 mm (a few steps) short of the target. Neither happened in 16 runs at real
+speed (`-t 1`), which the suite now uses for this test, nor on the Pico. The lost steps are the
+simulator's, not chased further here.
+
+**Still not covered:** positions in raw G-code, and programs or macros stored on the controller.
 
 ## What's next
 
@@ -872,7 +907,7 @@ results of running Arm's Device Connect. In short: the spec isn't public, so com
 isn't possible yet. Device Connect is the one real component that is, and it can be
 targeted now.
 
-Order: 31 (a safety bug, below), 28, 29. Items 26 and 27 are done. Item 28 is worth doing even
+Order: 28, 29. Items 26, 27 and 31 are done. Item 28 is worth doing even
 if MHS never ships.
 
 **26. Late replies: done** - see its section above.

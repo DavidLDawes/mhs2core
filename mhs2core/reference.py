@@ -100,7 +100,7 @@ def _limit_rows(caps: dict) -> list[str]:
 
         if mhs:
             row("Position", f"{_num(mhs['min'])} to {_num(mhs['max'])} {units['travel']}",
-                "mhs2core: refuses `move_axis` and `jog` targets outside it, with the gaps below")
+                "mhs2core: refuses `move_axis` and `jog` targets outside it. Machine coordinates")
         # core skips an axis with no $130 travel (tmp_set_soft_limits(), settings.c)
         if soft and axis["max_travel"]:
             row("Position", f"{_num(axis['max_travel'])} {units['travel']} of travel (`${130 + i}`)",
@@ -115,8 +115,7 @@ def _limit_rows(caps: dict) -> list[str]:
         ):
             row(kind, f"{_num(actual)} {unit} (`${n}`)", "grblHAL: caps every move")
             if ceiling:
-                feed = "the `feed_rate` of `move_axis` and `jog`, and " if kind == "Speed" else ""
-                row(kind, f"{_num(ceiling)} {unit}", f"mhs2core: caps {feed}new values written to `${n}`")
+                row(kind, f"{_num(ceiling)} {unit}", f"mhs2core: keeps `${n}` at or below it, and won't start otherwise")
     return rows
 
 
@@ -126,12 +125,8 @@ def _limit_gaps(caps: dict) -> list[str]:
     limited = [a for a in caps["axes"] if a["mhs_limits"]]
     if limited:
         gaps.append(
-            "mhs2core does not check positions in `run_gcode_line` or `run_gcode_program`."
-        )
-        gaps.append(
-            "mhs2core's position check takes an absolute `move_axis` target as a machine position in "
-            "mm. With a work offset (`G54`-`G59`, `G92`) or inches (`G20`) active, the machine can go "
-            "outside the range. In inches the same goes for relative moves and `jog`."
+            "mhs2core does not check positions in `run_gcode_line` or `run_gcode_program`, or anything in "
+            "programs and macros stored on the controller."
         )
     for axis in limited:
         for kind, actual, ceiling in (

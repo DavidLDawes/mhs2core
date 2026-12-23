@@ -862,3 +862,15 @@ async def test_state_passes_a_real_status_report_through(linked):
     state = await task
     assert state["state"] == "Run"
     assert state["machine_position"] == [1.0, 0.0, 0.0]
+
+
+@pytest.mark.asyncio
+async def test_a_line_break_inside_a_command_is_refused(linked):
+    """Two lines get two replies, so the second would go to the next command."""
+    link, transport = linked
+    with pytest.raises(ValueError, match="one line at a time"):
+        await link.send_command("G0 X1\n$110=9999")
+    assert transport.written == []
+    transport.answer_writes(["ok"])
+    await link.send_command("$X\r\n", timeout=1)
+    assert transport.written == [b"$X\n"]

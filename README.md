@@ -81,10 +81,16 @@ setting as a plain line instead of calling `set_setting`. An axis absent from th
 is unrestricted; unset entirely, nothing is restricted - see `mhs2core/server.py`'s module
 docstring.
 
-**Known gaps in those limits** (`PLAN.md` item 31, not fixed yet): a `$110`/`$120` setting that
-was already above its ceiling stays there, so rapids can exceed it; and position checks assume
-millimetres and no work offset, so with `G20`, `G54`-`G59` or `G92` active a move can end
-outside the range.
+The range is in machine coordinates, in mm. `move_axis` takes work coordinates, so an active
+`G54`-`G59`, `G92` or tool offset is added before checking. On an axis with limits, relative moves
+and jogs need the machine Idle, and nothing moves while `G51` scaling is active, because those
+can't be checked. Not covered: positions in raw G-code (`run_gcode_line`, `run_gcode_program`),
+and programs or macros stored on the controller.
+
+The server **refuses to start** if a controller setting is already above its ceiling
+(`$110`-`$117`, `$120`-`$127`) or `$13` (report in inches) is on, and says which. To lower one,
+start once without `MHS_LIMITS_CONFIG` and use `set_setting`. While limits are configured,
+`$RST` (back to defaults) is refused.
 
 `device://{id}/reference` puts all of this in one Markdown document for an agent or a person:
 the machine's description, each limit and who enforces it (mhs2core, grblHAL or nobody), what
@@ -274,13 +280,18 @@ call with `confirm=True` runs it, and a short program needs no confirmation:
 .venv\Scripts\python scripts/confirm_test.py COM6
 ```
 
-`scripts/limits_test.py` verifies `MHS_LIMITS_CONFIG` enforcement specifically - a
-temporary config restricting X - a rejected out-of-range `move_axis`/`jog` (position
-unchanged), an accepted in-range one with an over-ceiling `feed_rate` (clamped, not
-rejected, and the machine lands at the target), and both `set_setting` *and*
-`run_gcode_line` clamping `$110`/`$120` writes above the configured ceiling the same way
-(verified by reading the settings back, not just trusting "ok") - then a second session,
-started without `MHS_LIMITS_CONFIG`, restores the original values and position:
+`scripts/limits_test.py` verifies `MHS_LIMITS_CONFIG` enforcement, with a temporary config
+restricting X. **It moves X between 0 and 20 mm** (machine position), and X has to start in that
+range. It checks that:
+
+- the server refuses to start while `$110` is above its ceiling;
+- out-of-range moves and jogs are rejected and in-range ones land, also with a `G92` offset or
+  inches active; scaling, and a relative move while another is running, are refused;
+- a rapid stays within the velocity ceiling;
+- `$110`/`$120` writes are clamped however they are spelled (checked by reading them back), and
+  `$RST=$`, `$13=1` and a line break inside a command are refused.
+
+Then it restores the original settings and position, in a session without `MHS_LIMITS_CONFIG`:
 
 ```
 .venv\Scripts\python scripts/limits_test.py COM6
