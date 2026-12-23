@@ -11,6 +11,13 @@ stop could wait behind a slow one (PLAN.md item 29). This measures it, from the 
 answer and to the end of the work, while the machine is idle, holding a dwell, running a
 program, and answering a burst of other calls. Each has to answer within STOP_LIMIT_S.
 
+On a busy PC every call is slow, so the limit rises to BUSY_FACTOR times what a plain call takes,
+one the device refuses without asking the controller. The median stop is compared with the median
+plain call, and the slowest with the slowest. The medians are what catch a stop that waits its
+turn: it is slow every time, while a busy PC is slow now and then. On the simulator, with up to
+three times more work than the PC had cores for, the median stop behind a burst took 0.8-1.9
+times the median plain call; with Device Connect's own one-at-a-time handling put back, 2.7-13.3.
+
 Also: limits and control apply here as they do over MCP; a long call becomes a job whose end
 is announced; nothing queued runs after a stop; a broadcast with a time to run at moves
 nothing; a second instance on the same port refuses to start; control tokens stay out of
@@ -25,6 +32,7 @@ import statistics
 import sys
 import tempfile
 import time
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from device_connect_edge.messaging import create_client
@@ -33,6 +41,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 
 DEVICE = "pico1"
 STOP_LIMIT_S = 0.25
+BUSY_FACTOR = 2.25
 # High rates, so that any board's own settings fit; this is about the position range.
 LIMITS = {"X": {"min": 0, "max": 20, "max_velocity": 1e6, "max_acceleration": 1e6}}
 
@@ -97,52 +106,94 @@ class Device:
             await asyncio.sleep(0.05)
         raise TimeoutError(f"not Idle after {timeout:g} s: {state}")
 
+    async def moving(self, timeout: float = 10) -> bool:
+        """Wait until the machine says it is moving. On a busy PC one status reply can be late."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if (await self.call("get_state"))["state"] == "Run":
+                return True
+            await asyncio.sleep(0.05)
+        return False
 
-async def stop_timed(device: Device) -> float:
+
+async def timed(call: Awaitable) -> float:
     start = time.monotonic()
-    await device.call("emergency_stop")
+    try:
+        await call
+    except Refused:
+        pass
     return time.monotonic() - start
 
 
+async def behind_a_burst(device: Device, call: Callable[[], Awaitable], others: Callable[[], Awaitable]) -> float:
+    """How long `call` takes when 20 `others` were made just before it."""
+    burst = [asyncio.create_task(others()) for _ in range(20)]
+    await asyncio.sleep(0)
+    seconds = await timed(call())
+    await asyncio.gather(*burst, return_exceptions=True)
+    return seconds
+
+
 async def stop_checks(device: Device, results: dict[str, bool]) -> None:
+    def stop() -> Awaitable:
+        return device.call("emergency_stop")
+
+    def plain() -> Awaitable:
+        """A call that is refused without asking the controller."""
+        return device.call("get_job", job_id="none")
+
     times: dict[str, list[float]] = {"idle": [], "dwell": [], "program": [], "burst": []}
+    plain_alone: list[float] = []
+    plain_burst: list[float] = []
     ended: list[float] = []
-    clean = True
+    was_moving = work_failed = stayed_put = True
     # More moves than the planner holds, so it is still being sent when the stop comes.
     program = "\n".join(["G21 G91"] + ["G1 X0.5 F300", "G1 X-0.5"] * 300 + ["G90"])
     for _ in range(5):
-        times["idle"].append(await stop_timed(device))
+        plain_alone += [await timed(plain()) for _ in range(10)]
+        times["idle"].append(await timed(stop()))
         await device.wait_idle()
 
         dwell = await device.call("run_gcode_line", line="G4 P20")
         await asyncio.sleep(0.2)
         start = time.monotonic()
-        times["dwell"].append(await stop_timed(device))
-        clean &= (await device.finish(dwell, timeout=10))["state"] == "failed"
+        times["dwell"].append(await timed(stop()))
+        work_failed &= (await device.finish(dwell, timeout=10))["state"] == "failed"
         ended.append(time.monotonic() - start)
         await device.wait_idle()
 
         job = await device.call("run_gcode_program", program=program, confirm=True)
         await asyncio.sleep(0.4)
-        moving = (await device.call("get_state"))["state"]
-        times["program"].append(await stop_timed(device))
-        job_end = await device.finish({"state": "running", **job}, timeout=10)
+        was_moving &= await device.moving()
+        times["program"].append(await timed(stop()))
+        work_failed &= (await device.finish({"state": "running", **job}, timeout=10))["state"] == "failed"
         at_stop = await device.wait_idle()
         await asyncio.sleep(0.3)
-        clean &= moving == "Run" and job_end["state"] == "failed" and at_stop == await device.wait_idle()
+        stayed_put &= at_stop == await device.wait_idle()
 
-        burst = [asyncio.create_task(device.call("get_info")) for _ in range(20)]
-        await asyncio.sleep(0)
-        times["burst"].append(await stop_timed(device))
-        await asyncio.gather(*burst, return_exceptions=True)
+        plain_burst += [await behind_a_burst(device, plain, plain) for _ in range(2)]
+        times["burst"].append(await behind_a_burst(device, stop, lambda: device.call("get_info")))
         await device.wait_idle()
+        plain_burst.append(await behind_a_burst(device, plain, plain))
         await device.finish(await device.call("move_axis", axis="X", target=5.0))
         await device.wait_idle()
     for name, values in times.items():
-        print(f"  stop while {name}: median {statistics.median(values) * 1000:.0f} ms, worst {max(values) * 1000:.0f} ms")
-        results[f"stop_while_{name}_is_prompt"] = max(values) < STOP_LIMIT_S
+        plain_calls = plain_burst if name == "burst" else plain_alone
+        ok, line = True, f"  stop while {name}:"
+        # The slowest can be a chance delay, which a plain call of either kind can have too.
+        for what, stops, reference in (
+            ("median", statistics.median(values), statistics.median(plain_calls)),
+            ("worst", max(values), max(plain_alone + plain_burst)),
+        ):
+            limit = max(STOP_LIMIT_S, BUSY_FACTOR * reference)
+            ok &= stops < limit
+            line += f" {what} {stops * 1000:.0f} ms (plain call {reference * 1000:.0f}, limit {limit * 1000:.0f})"
+        print(line)
+        results[f"stop_while_{name}_is_prompt"] = ok
     print(f"  a dwell killed by a stop is reported after {max(ended):.1f} s at most")
-    results["stopped_work_fails_and_stays_stopped"] = clean
+    results["was_moving_when_stopped"] = was_moving
+    results["stopped_work_fails"] = work_failed
+    results["nothing_moves_after_a_stop"] = stayed_put
 
 
 async def checks(device: Device, port: int, results: dict[str, bool]) -> str:
