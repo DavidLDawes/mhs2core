@@ -108,6 +108,7 @@ STATE_POLL_MS = int(os.environ.get("MHS_STATE_POLL_MS", "250"))
 CLAIM_TIMEOUT_S = float(os.environ.get("MHS_CLAIM_TIMEOUT_S", "300"))
 CONFIRM_LINE_THRESHOLD = int(os.environ.get("MHS_CONFIRM_LINE_THRESHOLD", "20"))
 STARTUP_IDLE_WAIT_S = float(os.environ.get("MHS_STARTUP_IDLE_WAIT_S", "30"))
+HOMING_TIMEOUT_S = float(os.environ.get("MHS_HOMING_TIMEOUT_S", "300"))
 PROGRAM_DIR = os.environ.get("MHS_PROGRAM_DIR")  # unset: run_gcode_program(file=) disabled
 PROGRAM_MAX_BYTES = int(os.environ.get("MHS_PROGRAM_MAX_BYTES", str(10 * 1024 * 1024)))
 LIMITS_CONFIG_PATH = os.environ.get("MHS_LIMITS_CONFIG")
@@ -1050,10 +1051,15 @@ async def home(ctx: Context, axes: str | None = None) -> str:
     Selective-axis homing (`$H<axes>`) is a grblHAL extension over plain `$H` and its
     availability depends on the board's homing configuration - not guaranteed on
     every setup.
+
+    Returns once homing has finished: grblHAL answers `$H` only then, so this can take
+    minutes on a large or slow machine (up to MHS_HOMING_TIMEOUT_S, default 300). Giving
+    up or cancelling this call does NOT stop the machine; only emergency_stop does
+    (core: homing can't be interrupted by anything but a reset).
     """
     _control.require(ctx.request_context.session)
     line = "$H" if axes is None else f"$H{axes.upper()}"
-    await _link(ctx).send_command(line)
+    await _link(ctx).send_command(line, timeout=HOMING_TIMEOUT_S)
     return "ok"
 
 

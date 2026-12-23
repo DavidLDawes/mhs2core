@@ -10,8 +10,8 @@ the real code, driven with a fake reader/writer that a test controls line by lin
 This is the gap PLAN.md item 16 and CLAUDE.md both call out: "a mocked-serial-port
 test of the reader loop's demultiplexing... would catch regressions there without
 needing the bench board" - including the stale-disconnect-sentinel bug
-(_mark_disconnected's `_cmd_lock.locked()` guard) that was previously only ever
-caught on real hardware.
+(a disconnect with nothing in flight) that was previously only ever caught on real
+hardware.
 """
 
 import asyncio
@@ -32,6 +32,13 @@ class FakeTransport:
         self._inbound: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.written: list[bytes] = []
         self.closed = False
+        self._answers: list[list[str]] = []
+
+    def answer_writes(self, *answers: list[str]) -> None:
+        """Script the lines sent back for each coming write, in order - a controller
+        only ever replies to something, so feed()ing a reply first isn't realistic
+        (and GrblLink drops an ok/error that arrives with nothing outstanding)."""
+        self._answers.extend(answers)
 
     def feed(self, line: str) -> None:
         self._inbound.put_nowait((line + "\n").encode())
@@ -46,6 +53,9 @@ class FakeTransport:
 
     def write(self, data: bytes) -> None:
         self.written.append(data)
+        if self._answers:
+            for line in self._answers.pop(0):
+                self.feed(line)
 
     async def drain(self) -> None:
         return None
@@ -348,9 +358,8 @@ async def test_disconnect_with_nothing_in_flight_does_not_leave_a_stale_sentinel
     unplug or reset while idle) has nobody to consume it, so
     it used to sit in the reply queue and get wrongly handed to the *next*, unrelated
     send_command() after reconnecting - reporting a spurious failure for a command
-    that actually succeeded. _mark_disconnected() now only enqueues the sentinel
-    when _cmd_lock.locked() (i.e. a real send_command() is waiting on it). This test
-    drives exactly that sequence with no hardware at all.
+    that actually succeeded. Replies, the sentinel included, now go only to the
+    command they belong to. This test drives exactly that sequence with no hardware.
     """
     monkeypatch.setattr("mhs2core.grbl_link.RECONNECT_BACKOFF", (0.01,))
     transport1 = FakeTransport()
@@ -588,11 +597,190 @@ async def test_reboot_times_out_if_the_controller_neither_refuses_nor_drops(link
     link, transport = linked
     with pytest.raises(GrblLinkError):
         await link.reboot(timeout=0.05)
-    # The lock was released, so ordinary commands still work afterward.
-    task = asyncio.create_task(link.send_command("$X"))
+    # Once $REBOOT's own late reply is in, ordinary commands work again.
+    transport.feed("error:3")
+    transport.answer_writes(["ok"])
+    assert await link.send_command("$X", timeout=1) == []
+
+
+# --------------------------------------- replies owed after the caller stopped waiting
+
+BANNER = "GrblHAL 1.1f ['$' or '$HELP' for help]"
+
+
+@pytest.mark.asyncio
+async def test_late_reply_after_a_timeout_is_not_given_to_the_next_command(linked):
+    """Regression test (PLAN.md item 26): `$H` outlasting its timeout left its reply for
+    the next command, so a good `G0 X1` was reported as rejected with $H's error:8."""
+    link, transport = linked
+    with pytest.raises(GrblLinkError, match="no reply"):
+        await link.send_command("$H", timeout=0.02)
+    transport.feed("[MSG:from the homing cycle]")
+    transport.feed("error:8")
+    transport.answer_writes(["[its own output]", "ok"])
+    assert await link.send_command("G0 X1", timeout=1) == ["[its own output]"]
+
+
+@pytest.mark.asyncio
+async def test_late_reply_after_a_cancelled_call_is_not_given_to_the_next_command(linked):
+    """The same bug by another route: an MCP client cancelling a tool call cancels the
+    send_command() under it, but the controller still answers the line."""
+    link, transport = linked
+    task = asyncio.create_task(link.send_command("$H"))
     await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    transport.feed("error:8")
+    transport.answer_writes(["ok"])
+    assert await link.send_command("G0 X1", timeout=1) == []
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_call_still_queued_on_the_lock_owes_nothing(linked):
+    link, transport = linked
+    first = asyncio.create_task(link.send_command("CMD1"))
+    await asyncio.sleep(0)
+    queued = asyncio.create_task(link.send_command("CMD2"))
+    await asyncio.sleep(0)
+    queued.cancel()
+    await asyncio.gather(queued, return_exceptions=True)
+    transport.feed("ok")
+    await first
+    transport.answer_writes(["ok"])
+    await link.send_command("CMD3", timeout=1)
+    assert transport.written == [b"CMD1\n", b"CMD3\n"]
+
+
+@pytest.mark.asyncio
+async def test_nothing_is_sent_while_a_reply_is_still_owed(linked):
+    link, transport = linked
+    with pytest.raises(GrblLinkError):
+        await link.send_command("$H", timeout=0.02)
+    with pytest.raises(GrblLinkError, match=r"'G0 X1' was not sent.*'\$H'"):
+        await link.send_command("G0 X1", timeout=0.02)
+    assert transport.written == [b"$H\n"]
+
+    # One already waiting goes out as soon as the owed reply arrives.
+    transport.answer_writes(["ok"])
+    waiting = asyncio.create_task(link.send_command("G0 X2", timeout=1))
+    await asyncio.sleep(0.01)
+    assert transport.written == [b"$H\n"]
+    transport.feed("ok")
+    await waiting
+    assert transport.written == [b"$H\n", b"G0 X2\n"]
+
+
+@pytest.mark.asyncio
+async def test_disconnect_clears_an_owed_reply(sequencer, monkeypatch):
+    monkeypatch.setattr("mhs2core.grbl_link.RECONNECT_BACKOFF", (0.01,))
+    transport1, transport2 = FakeTransport(), FakeTransport()
+    sequencer.push(transport1)
+    sequencer.push(transport2)
+    link = GrblLink("FAKE")
+    await link.connect()
+    with pytest.raises(GrblLinkError):
+        await link.send_command("$H", timeout=0.02)
+    transport1.feed_eof()
+    await _wait_for_writer(link, transport2)
+    transport2.answer_writes(["ok"])
+    assert await link.send_command("G0 X1", timeout=1) == []
+    await link.close()
+
+
+@pytest.mark.asyncio
+async def test_reset_ends_the_wait_for_a_reply_that_will_never_come(linked, monkeypatch):
+    """core never answers a line a reset interrupted, it only prints its banner. That
+    used to hold the link for the whole timeout - after an emergency stop, of all times."""
+    monkeypatch.setattr("mhs2core.grbl_link.RESET_GRACE_S", 0.02)
+    link, transport = linked
+    task = asyncio.create_task(link.send_command("$H", timeout=30))
+    await asyncio.sleep(0)
+    await link.send_realtime("reset")
+    transport.feed("ALARM:6")
+    transport.feed(BANNER)
+    with pytest.raises(GrblLinkError, match="was reset before it answered"):
+        await asyncio.wait_for(task, 1)
+    transport.answer_writes(["[MSG:Caution: Unlocked]", "ok"])
+    assert await link.send_command("$X", timeout=1) == ["[MSG:Caution: Unlocked]"]
+
+
+@pytest.mark.asyncio
+async def test_reset_clears_a_reply_owed_from_before_it(linked, monkeypatch):
+    monkeypatch.setattr("mhs2core.grbl_link.RESET_GRACE_S", 0.02)
+    link, transport = linked
+    with pytest.raises(GrblLinkError):
+        await link.send_command("$H", timeout=0.02)
+    monkeypatch.setattr("mhs2core.grbl_link.GREETING_S", 0)  # e.g. the board's reset button
+    transport.feed(BANNER)
+    transport.answer_writes(["ok"])
+    assert await link.send_command("$X", timeout=1) == []
+
+
+@pytest.mark.asyncio
+async def test_usb_greeting_is_not_mistaken_for_a_reset(linked, monkeypatch):
+    """Regression test for a bug in the first version of the reset handling, found on a
+    Pico 2 and not by the simulator: core greets a new USB connection with the same banner
+    200 ms in. With a slow line already running, that line was declared lost, and its real
+    reply went to the next command."""
+    monkeypatch.setattr("mhs2core.grbl_link.RESET_GRACE_S", 0.02)
+    link, transport = linked
+    task = asyncio.create_task(link.send_command("G4 P3"))
+    await asyncio.sleep(0)
+    transport.feed(BANNER)
+    await asyncio.sleep(0.1)  # well past the grace period, no output, still running
+    assert not task.done()
     transport.feed("ok")
     await task
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("banner", [BANNER, "Grbl 1.1f ['$' for help]"])
+async def test_line_sent_just_after_a_reset_still_gets_its_reply(linked, monkeypatch, banner):
+    """Such a line is outstanding when the banner arrives, but the reset didn't kill it.
+    Its output keeps the wait alive past the grace period."""
+    monkeypatch.setattr("mhs2core.grbl_link.RESET_GRACE_S", 0.1)
+    link, transport = linked
+    await link.send_realtime("reset")
+    task = asyncio.create_task(link.send_command("$$"))
+    await asyncio.sleep(0)
+    transport.feed(banner)
+    for n in range(4):
+        await asyncio.sleep(0.05)
+        transport.feed(f"${n}=1")
+    transport.feed("ok")
+    assert await task == [banner, "$0=1", "$1=1", "$2=1", "$3=1"]
+    await asyncio.sleep(0.15)  # the timer mustn't fire into the next command
+    transport.answer_writes(["ok"])
+    assert await link.send_command("$X", timeout=1) == []
+
+
+@pytest.mark.asyncio
+async def test_reply_with_nothing_outstanding_is_dropped(linked):
+    link, transport = linked
+    transport.feed("error:8")  # e.g. for a line sent before this server started
+    await asyncio.sleep(0.01)
+    transport.answer_writes(["ok"])
+    assert await link.send_command("$X", timeout=1) == []
+
+
+@pytest.mark.asyncio
+async def test_home_waits_longer_than_an_ordinary_command(monkeypatch):
+    from types import SimpleNamespace
+
+    from mhs2core import server
+
+    sent = []
+
+    class Link:
+        async def send_command(self, line, timeout=30.0):
+            sent.append((line, timeout))
+
+    monkeypatch.setattr(server, "_link", lambda ctx: Link())
+    ctx = SimpleNamespace(request_context=SimpleNamespace(session=object()))
+    assert await server.home(ctx, axes="xy") == "ok"
+    assert sent == [("$HXY", server.HOMING_TIMEOUT_S)]
+    assert server.HOMING_TIMEOUT_S > 30
 
 
 # ------------------------------------------------- server startup while not Idle
@@ -606,9 +794,7 @@ async def test_startup_read_retries_while_the_controller_is_not_idle(linked):
     from mhs2core.server import _read_auto_report_interval_when_idle
 
     link, transport = linked
-    transport.feed("error:8")  # first attempt: still moving
-    transport.feed("$481=200")
-    transport.feed("ok")  # second attempt: Idle now
+    transport.answer_writes(["error:8"], ["$481=200", "ok"])  # still moving, then Idle
     assert await _read_auto_report_interval_when_idle(link, timeout=5) == 200
     assert transport.written == [b"$$\n", b"$$\n"]
 
@@ -618,7 +804,7 @@ async def test_startup_read_raises_other_errors_immediately(linked):
     from mhs2core.server import _read_auto_report_interval_when_idle
 
     link, transport = linked
-    transport.feed("error:3")
+    transport.answer_writes(["error:3"])
     with pytest.raises(GrblCommandError):
         await _read_auto_report_interval_when_idle(link, timeout=5)
     assert transport.written == [b"$$\n"]  # no retry
@@ -629,8 +815,7 @@ async def test_startup_read_gives_up_with_a_clear_error_if_never_idle(linked):
     from mhs2core.server import _read_auto_report_interval_when_idle
 
     link, transport = linked
-    for _ in range(10):
-        transport.feed("error:8")
+    transport.answer_writes(*[["error:8"]] * 10)
     with pytest.raises(GrblLinkError, match="still not Idle"):
         await _read_auto_report_interval_when_idle(link, timeout=0.3)
 

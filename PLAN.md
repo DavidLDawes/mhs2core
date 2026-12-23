@@ -6,8 +6,7 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-24 (the bench Pico now runs firmware built from the user's core fork,
-including the build-info fix, verified with all nine hardware scripts - item 24).
+Last updated 2026-12-22 (item 26 fixed). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
 |---|---|---|
@@ -29,13 +28,14 @@ including the build-info fix, verified with all nine hardware scripts - item 24)
 | 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (138 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
-| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now seven) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
+| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now eight) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
 | 23 | Thread-based serial transport replacing `pyserial-asyncio` | **done**, unit-tested + verified on hardware (including a physical USB unplug) and the simulator |
 | 25 | Several boards: select by USB serial, exclusive open, device-id rule, driver check, identity; `list_boards.py`, `mcp_config.py` (Controller/PICO2-PLAN.md item 3) | **done**, unit-tested (181) + verified on the Pico 2: hardware suite 9/9, reboot scripts via `hwgrep://SER=`, refusals (wrong driver, busy board, ambiguous selector, bad id). Found and fixed on the way: a close-order race that crashed a server once in ~25 startups |
 | 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
+| 26 | Bug: a command whose caller stopped waiting (timeout, client cancel) left its reply for the next command; a reset mid-command held the link for 30 s | **done**, unit-tested + verified on the Pico 2 and the simulator (`late_reply_test.py`) |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -778,6 +778,44 @@ that a Pico 2 is on the bench next to the Pico.
 Not verified: the post-reconnect identity check against a genuinely re-flashed board.
 That needs an image for a different chip, which the Pico 2 would refuse to boot. It's
 covered by unit tests with a fake link.
+
+### Late replies (item 26)
+
+Replies carry nothing that says which line they answer; only their order does. All
+commands shared one reply queue, so a reply whose caller had stopped waiting went to the
+*next* command, and every one after that was off by one. Two ways to get there:
+- **a timeout**: `home` had the ordinary 30 s, and `$H` is answered only when homing ends;
+- **the MCP client cancelling a call** (Esc in Claude Code), which cancels the
+  `send_command()` under it. On the old code, after one cancelled `G4 P3`, the next `info`
+  came back empty and a 20 s dwell reported `ok` after 0.0 s.
+
+Now each command has its own `_Command` record, which outlives its caller:
+- An abandoned command's reply is discarded when it arrives. Until then nothing else is
+  sent: later calls wait, then fail with "was not sent: the controller still hasn't answered
+  ...". Refusing is deliberate. Guessing that the reply is lost would bring the bug back.
+- **A reset ends the wait.** core never answers a line that a reset interrupted
+  (`if(ABORTED) break;`, protocol.c); it only prints its banner. An emergency stop used to
+  leave the link blocked for the rest of the 30 s, so `$X` had to wait too. Now it's ~1.5 s
+  (`RESET_GRACE_S`, because a line sent just after the reset does get its reply).
+- A reply with nothing outstanding is dropped, for example one to a line that a previous
+  server process sent.
+- `home` waits `MHS_HOMING_TIMEOUT_S` (default 300).
+
+**The bench caught what the simulator couldn't.** The first version passed every unit test
+and the whole simulator suite, then failed on the Pico 2: core also prints the banner as a
+greeting, 200 ms after a USB connection opens. A dwell already running at that point was
+declared lost, and its real `ok` then went to the next command: the same bug, from the fix. A
+banner within `GREETING_S` of connecting now counts as a reset only if this link sent one.
+
+Verified: `late_reply_test.py` 3 of 3 on the Pico 2 (RP2350, COM7), as well as
+`reconnect_test` and `native_autoreport_test`; all 8 suite scripts on the simulator, where
+the new script fails against the old link; unit tests on Python 3.10 and 3.15; 1.01 ms per
+line, unchanged. **Not run on hardware:** the scripts that move axes, and a real homing cycle
+(homing is disabled on the bench).
+
+**Left as is:** a program line that legitimately takes over 30 s (a long `G4`, or `M0` waiting
+for the operator) still fails its job, as before. It no longer corrupts what follows. Fixing it
+means deciding how long a job may wait on one line.
 
 ## What's next
 
