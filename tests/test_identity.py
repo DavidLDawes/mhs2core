@@ -113,7 +113,7 @@ async def test_reconnect_to_an_unexpected_image_closes_the_link(monkeypatch):
     monkeypatch.setattr(server, "EXPECT_DRIVER", "RP2350")
     monkeypatch.setattr(server, "_identity_error", None)
     link = _FakeLink([["[DRIVER:RP2040@200MHz]"]])
-    await server._verify_identity_after_reconnect(link)
+    await server._verify_after_reconnect(link, LimitsConfig(axes={}))
     assert link.closed
     assert "RP2040@200MHz" in server._identity_error
     state = await server._read_state(link)
@@ -128,6 +128,39 @@ async def test_reconnect_to_the_expected_image_keeps_the_link(monkeypatch):
     monkeypatch.setattr(server, "_identity_error", None)
     # first $I fails (the board is still booting), the retry answers
     link = _FakeLink([GrblCommandError("$I", "error:8", []), ["[DRIVER:RP2350@150MHz]"]])
-    await server._verify_identity_after_reconnect(link)
+    await server._verify_after_reconnect(link, LimitsConfig(axes={}))
     assert not link.closed
     assert server._identity_error is None
+
+
+X_LIMITS = LimitsConfig.from_dict({"X": {"min": 0, "max": 20, "max_velocity": 200, "max_acceleration": 10}})
+
+
+@pytest.mark.asyncio
+async def test_reconnect_with_a_setting_above_its_ceiling_closes_the_link(monkeypatch):
+    """E.g. a board that was re-flashed, or reset to defaults, while disconnected."""
+    from mhs2core import server
+    monkeypatch.setattr(server, "EXPECT_DRIVER", None)
+    monkeypatch.setattr(server, "_identity_error", None)
+    link = _FakeLink([["$110=500.000", "$120=10.000"]])
+    await server._verify_after_reconnect(link, X_LIMITS)
+    assert link.closed and "$110=500" in server._identity_error
+
+
+@pytest.mark.asyncio
+async def test_reconnect_while_still_moving_waits_instead_of_closing(monkeypatch):
+    """Closing the link would take emergency_stop away from a moving machine."""
+    from mhs2core import server
+    from mhs2core.grbl_link import GrblCommandError
+    slept = []
+
+    async def no_sleep(seconds):
+        slept.append(seconds)
+
+    monkeypatch.setattr(server.asyncio, "sleep", no_sleep)
+    monkeypatch.setattr(server, "EXPECT_DRIVER", None)
+    monkeypatch.setattr(server, "_identity_error", None)
+    busy = GrblCommandError("$$", "error:8", [])
+    link = _FakeLink([busy, busy, ["$110=200.000", "$120=10.000"]])
+    await server._verify_after_reconnect(link, X_LIMITS)
+    assert not link.closed and len(slept) == 2

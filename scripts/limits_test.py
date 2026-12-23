@@ -1,37 +1,30 @@
 #!/usr/bin/env python3
-"""Verify MHS_LIMITS_CONFIG enforcement against real hardware.
+"""Verify MHS_LIMITS_CONFIG enforcement against a real controller.
 
     python scripts/limits_test.py <serial-port>
 
-Runs the server with a temporary limits config restricting X to [0, 20] with a
-max_velocity/max_acceleration well under the bench board's own $110/$120, then
-proves:
+MOVES X, within 0-20 mm of machine position. X must start inside that range.
 
-  - move_axis (absolute) past X's max is rejected outright - nothing sent, machine
-    position unchanged.
-  - move_axis (absolute) within range, with feed_rate above max_velocity, is
-    accepted (clamped, not rejected) and the machine actually lands there.
-  - jog past X's max (relative, resolved against the live position) is rejected
-    the same way.
-  - jog within range is accepted.
-  - set_setting on X's max-rate ($110) and acceleration ($120) settings clamps a
-    value above the configured ceiling instead of writing it verbatim - verified by
-    reading device://pico1/settings back afterward, not just trusting the "ok".
-  - run_gcode_line writing the same $110/$120 settings directly is clamped exactly
-    the same way - this is the gap a first hardware pass of this script actually
-    caught: set_setting() clamped, but run_gcode_line() didn't, so the ceiling
-    could be bypassed just by choosing a different tool. Fixed in server.py's
-    _clamp_setting_line(), now shared by both (and run_gcode_program).
+Restricts X to [0, 20] mm, 200 mm/min and 5 mm/sec^2, below the bench board's own
+$110/$120, then proves:
 
-A deliberate consequence of "no command can ever violate the ceiling": once $110/
-$120 have been clamped down under this test's config, nothing in *this* session can
-write them back above that ceiling - restoring them needs a second session, started
-without MHS_LIMITS_CONFIG, which this script opens for exactly that after the
-checks above are done.
+  - the server refuses to start while $110 is above the ceiling, and starts once it isn't.
+  - move_axis and jog past the limit are rejected with nothing sent; within it they land.
+  - the limit holds in machine coordinates and mm whatever is active: a G92 offset, inches
+    (G20), scaling (G51). Each of these used to get past it (PLAN.md item 31).
+  - a second relative move while the first is still running is rejected.
+  - a rapid stays within max_velocity.
+  - no spelling of a $110/$120 write gets above the ceiling, through set_setting or
+    run_gcode_line; $RST=$ and $13=1 are rejected, and so is a second line hidden after a
+    line break.
+
+Nothing in a limited session can put $110/$120 back above the ceiling, so the originals
+are read before and restored after, in sessions without MHS_LIMITS_CONFIG.
 """
 
 import asyncio
 import json
+import os
 import sys
 import tempfile
 import time
@@ -77,146 +70,177 @@ async def wait_idle(session: ClientSession, timeout: float, x: float | None = No
     raise TimeoutError(f"still not idle after {timeout}s")
 
 
+def server_params(port: str, config_path: str | None = None) -> StdioServerParameters:
+    env = {"MHS_SERIAL_PORT": port, "MHS_DEVICE_ID": "pico1"}
+    if config_path:
+        env["MHS_LIMITS_CONFIG"] = config_path
+    return StdioServerParameters(command=sys.executable, args=["-m", "mhs2core.server"], env=env)
+
+
+async def refuses_to_start(params: StdioServerParameters) -> bool:
+    """stdin stays open, so a server that does start keeps running, and is a failure."""
+    process = await asyncio.create_subprocess_exec(
+        params.command, *params.args, env={**os.environ, **params.env},
+        stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    try:
+        _, err = await asyncio.wait_for(_drain(process), 30)
+    except asyncio.TimeoutError:
+        process.kill()
+        await process.wait()
+        return False
+    return process.returncode != 0 and b"refusing to start" in err
+
+
+async def _drain(process: asyncio.subprocess.Process) -> tuple[None, bytes]:
+    err = await process.stderr.read()
+    await process.wait()
+    return None, err
+
+
 async def main() -> int:
     if len(sys.argv) != 2:
         sys.stderr.write("usage: limits_test.py <serial-port>\n")
         return 2
     port = sys.argv[1]
-
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as f:
         json.dump(LIMITS_CONFIG, f)
         config_path = f.name
+    results: dict[str, bool] = {}
 
-    params = StdioServerParameters(
-        command=sys.executable,
-        args=["-m", "mhs2core.server"],
-        env={
-            "MHS_SERIAL_PORT": port,
-            "MHS_DEVICE_ID": "pico1",
-            "MHS_LIMITS_CONFIG": config_path,
-        },
-    )
-
-    results = {}
-
+    async with stdio_client(server_params(port)) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            settings = await get_settings(session)
+            original = {n: settings[n] for n in ("110", "120")}
+            state = await get_state(session)
+            start_x = state["machine_position"][0]
+            print(f"start: {state['state']}, X={start_x}, $110={original['110']}, $120={original['120']}")
+            if not 0 <= start_x <= 20:
+                sys.stderr.write("X has to start between 0 and 20 mm (machine position)\n")
+                return 2
+            if state["state"] == "Alarm":
+                await session.call_tool("run_gcode_line", {"line": "$X"})
+            await session.call_tool("set_setting", {"setting_id": 110, "value": "201"})
+            await session.call_tool("set_setting", {"setting_id": 120, "value": "5"})
     try:
-        async with stdio_client(params) as (read, write):
+        results["refuses_to_start_above_ceiling"] = await refuses_to_start(server_params(port, config_path))
+        async with stdio_client(server_params(port)) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                await session.call_tool("acquire_control", {})
-
-                settings = await get_settings(session)
-                original_max_rate = settings["110"]
-                original_accel = settings["120"]
-
-                start_x = (await get_state(session))["machine_position"][0]
-                print(f"starting X position: {start_x}")
-
-                # 1. Absolute move past max is rejected, position unchanged.
-                result = await session.call_tool(
-                    "move_axis", {"axis": "X", "target": 25.0, "mode": "absolute", "feed_rate": 100}
-                )
-                results["move_past_max_rejected"] = result.isError
-                print("move_axis to 25 (max=20) ->", "rejected" if result.isError else "FAIL: accepted")
-                unchanged = (await get_state(session))["machine_position"][0]
-                results["position_unchanged_after_rejection"] = unchanged == start_x
-
-                # 2. Absolute move within range, feed_rate above max_velocity: accepted (clamped).
-                result = await session.call_tool(
-                    "move_axis", {"axis": "X", "target": 15.0, "mode": "absolute", "feed_rate": 5000}
-                )
-                results["move_within_range_with_high_feed_accepted"] = not result.isError
-                print(
-                    "move_axis to 15 with feed_rate=5000 (max_velocity=200) ->",
-                    "accepted" if not result.isError else "FAIL: rejected",
-                )
-                await wait_idle(session, 30, x=15.0)
-                landed = (await get_state(session))["machine_position"][0]
-                results["landed_at_target"] = abs(landed - 15.0) < 0.01
-                print(f"landed at X={landed}")
-
-                # 3. jog past max is rejected (relative, resolved from live position 15 -> 25).
-                result = await session.call_tool("jog", {"axis": "X", "distance": 10.0, "feed_rate": 100})
-                results["jog_past_max_rejected"] = result.isError
-                print("jog +10 from X=15 (max=20) ->", "rejected" if result.isError else "FAIL: accepted")
-                unchanged2 = (await get_state(session))["machine_position"][0]
-                results["position_unchanged_after_jog_rejection"] = abs(unchanged2 - 15.0) < 0.01
-
-                # 4. jog within range is accepted.
-                result = await session.call_tool("jog", {"axis": "X", "distance": -5.0, "feed_rate": 5000})
-                results["jog_within_range_accepted"] = not result.isError
-                print(
-                    "jog -5 from X=15 with feed_rate=5000 (max_velocity=200) ->",
-                    "accepted" if not result.isError else "FAIL: rejected",
-                )
-                await wait_idle(session, 30, x=10.0)
-                landed2 = (await get_state(session))["machine_position"][0]
-                results["jog_landed_at_target"] = abs(landed2 - 10.0) < 0.01
-                print(f"landed at X={landed2}")
-
-                # 5. set_setting clamps $110 (max rate) above the configured ceiling.
-                result = await session.call_tool("set_setting", {"setting_id": 110, "value": "9999"})
-                results["set_setting_max_rate_accepted"] = not result.isError
-                settings = await get_settings(session)
-                results["max_rate_clamped"] = float(settings["110"]) == 200.0
-                print(f"$110 after writing 9999 (max_velocity=200) -> {settings['110']}")
-
-                # 6. set_setting clamps $120 (acceleration) above the configured ceiling.
-                result = await session.call_tool("set_setting", {"setting_id": 120, "value": "9999"})
-                results["set_setting_accel_accepted"] = not result.isError
-                settings = await get_settings(session)
-                results["accel_clamped"] = float(settings["120"]) == 5.0
-                print(f"$120 after writing 9999 (max_acceleration=5) -> {settings['120']}")
-
-                # 7. run_gcode_line writing the same settings is clamped too, not just
-                # set_setting - the gap a first pass of this script actually found.
-                result = await session.call_tool("run_gcode_line", {"line": "$110=8888"})
-                results["run_gcode_line_max_rate_accepted"] = not result.isError
-                settings = await get_settings(session)
-                results["run_gcode_line_max_rate_clamped"] = float(settings["110"]) == 200.0
-                print(f"$110 after run_gcode_line('$110=8888') -> {settings['110']}")
-
-                result = await session.call_tool("run_gcode_line", {"line": "$120=8888"})
-                results["run_gcode_line_accel_accepted"] = not result.isError
-                settings = await get_settings(session)
-                results["run_gcode_line_accel_clamped"] = float(settings["120"]) == 5.0
-                print(f"$120 after run_gcode_line('$120=8888') -> {settings['120']}")
-
-                await session.call_tool("release_control", {})
-
-        # Restoring $110/$120 above this test's ceiling can't be done from a session
-        # that's still enforcing it - by design (see module docstring). Open a fresh
-        # session with no MHS_LIMITS_CONFIG at all to undo it and move X back.
-        restore_params = StdioServerParameters(
-            command=sys.executable,
-            args=["-m", "mhs2core.server"],
-            env={"MHS_SERIAL_PORT": port, "MHS_DEVICE_ID": "pico1"},
-        )
-        async with stdio_client(restore_params) as (read, write):
+                await session.call_tool("set_setting", {"setting_id": 110, "value": "200"})
+        async with stdio_client(server_params(port, config_path)) as (read, write):
             async with ClientSession(read, write) as session:
                 await session.initialize()
-                await session.call_tool("acquire_control", {})
-                await session.call_tool("set_setting", {"setting_id": 110, "value": original_max_rate})
-                await session.call_tool("set_setting", {"setting_id": 120, "value": original_accel})
-                settings = await get_settings(session)
-                results["max_rate_restored"] = float(settings["110"]) == float(original_max_rate)
-                results["accel_restored"] = float(settings["120"]) == float(original_accel)
-
-                result = await session.call_tool(
-                    "move_axis",
-                    {"axis": "X", "target": start_x, "mode": "absolute", "feed_rate": 200},
-                )
-                await wait_idle(session, 30, x=start_x)
-                results["restored_start_position"] = not result.isError
-                await session.call_tool("release_control", {})
+                await check_limits(session, results)
     finally:
         Path(config_path).unlink(missing_ok=True)
+        async with stdio_client(server_params(port)) as (read, write):
+            async with ClientSession(read, write) as session:
+                await session.initialize()
+                await wait_idle(session, 60)
+                # `$X` first: after an error, grblHAL repeats it for every G-code line until
+                # a `$` command succeeds.
+                for line in ("$X", "G50", "G92.1", "G21", "G90"):
+                    await session.call_tool("run_gcode_line", {"line": line})
+                for n, value in original.items():
+                    await session.call_tool("set_setting", {"setting_id": int(n), "value": value})
+                settings = await get_settings(session)
+                results["settings_restored"] = all(float(settings[n]) == float(v) for n, v in original.items())
+                await session.call_tool("run_gcode_line", {"line": f"G53 G0 X{start_x}"})
+                await wait_idle(session, 30, x=start_x)
+                results["restored_start_position"] = True
 
     for name, ok in results.items():
         print(f"  {'ok' if ok else 'FAIL'}  {name}")
     all_ok = all(results.values())
     print("PASS" if all_ok else "FAIL")
     return 0 if all_ok else 1
+
+
+async def check_limits(session: ClientSession, results: dict[str, bool]) -> None:
+    async def call(tool: str, **args) -> bool:
+        result = await session.call_tool(tool, args)
+        print(f"  {tool} {args} -> {result.content[0].text[:150]}")
+        return not result.isError
+
+    async def gcode(line: str) -> bool:
+        return await call("run_gcode_line", line=line)
+
+    async def x_now() -> float:
+        return (await get_state(session))["machine_position"][0]
+
+    async def lands(name: str, x: float, tool: str, **args) -> None:
+        accepted = await call(tool, **args)
+        if accepted:
+            await wait_idle(session, 60, x=x)
+        results[name] = accepted and abs(await x_now() - x) < 0.01
+
+    async def rejected(name: str, tool: str, **args) -> None:
+        before = await x_now()
+        accepted = await call(tool, **args)
+        await asyncio.sleep(0.2)
+        results[name] = not accepted and await x_now() == before
+
+    print("plain moves")
+    await rejected("move_past_max", "move_axis", axis="X", target=25, feed_rate=100)
+    await lands("move_within_range", 15, "move_axis", axis="X", target=15, feed_rate=5000)
+    await rejected("jog_past_max", "jog", axis="X", distance=10, feed_rate=100)
+    await rejected("relative_past_max", "move_axis", axis="X", target=10, mode="relative")
+    await lands("jog_within_range", 10, "jog", axis="X", distance=-5, feed_rate=5000)
+
+    print("G92 offset: work X0 at machine X10")
+    await gcode("G92 X0")
+    await rejected("offset_move_past_max", "move_axis", axis="X", target=18)
+    await lands("offset_move_within_range", 15, "move_axis", axis="X", target=5)
+    await rejected("offset_move_past_min", "move_axis", axis="X", target=-11)
+    await gcode("G92.1")
+
+    print("inches active")
+    await gcode("G20")
+    await lands("inches_move_is_mm", 12, "move_axis", axis="X", target=12)
+    await gcode("G20")
+    await lands("inches_jog_is_mm", 13.5, "jog", axis="X", distance=1.5, feed_rate=100)
+    await gcode("G21")
+
+    print("scaling active")
+    await gcode("G51 X2")
+    await rejected("scaling_refused", "move_axis", axis="X", target=15)
+    await gcode("G50")
+
+    print("second relative move while the first runs; peak speed of a rapid")
+    await lands("back_to_1", 1, "move_axis", axis="X", target=1)
+    accepted = await call("move_axis", axis="X", target=15, mode="relative")
+    results["queued_relative_refused"] = accepted and not await call("move_axis", axis="X", target=15, mode="relative")
+    peak, deadline = 0.0, time.monotonic() + 60
+    while time.monotonic() < deadline:
+        state = await get_state(session)
+        peak = max(peak, float(state["fields"].get("FS", "0").split(",")[0]))
+        if state["state"] == "Idle" and abs(state["machine_position"][0] - 16) < 0.01:
+            break
+        await asyncio.sleep(0.05)
+    print(f"  peak {peak:g} mm/min")
+    results["first_relative_landed"] = abs(await x_now() - 16) < 0.01
+    results["rapid_within_max_velocity"] = 0 < peak <= 200.5
+
+    print("settings")
+    for name, tool, args in (
+        ("set_setting", "set_setting", {"setting_id": 110, "value": "9999"}),
+        ("raw_line", "run_gcode_line", {"line": "$110=8888"}),
+        ("space_in_name", "run_gcode_line", {"line": "$ 110=8888"}),
+        ("trailing_text", "run_gcode_line", {"line": "$110=8888;x"}),
+    ):
+        results[f"max_rate_clamped_{name}"] = (
+            await call(tool, **args) and float((await get_settings(session))["110"]) == 200
+        )
+    results["accel_clamped"] = (
+        await call("set_setting", setting_id=120, value="9999") and float((await get_settings(session))["120"]) == 5
+    )
+    results["reset_to_defaults_refused"] = not await gcode("$RST=$")
+    results["report_inches_refused"] = not await gcode("$13=1")
+    results["second_line_refused"] = not await gcode("G4 P0\n$110=8888")
+    settings = await get_settings(session)
+    results["settings_unchanged"] = (float(settings["110"]), float(settings["120"])) == (200, 5)
 
 
 if __name__ == "__main__":

@@ -60,16 +60,20 @@ and velocity/acceleration ceiling (see `mhs2core/limits.py`) - enforced here, be
 anything reaches the controller, independent of grblHAL's own `$20`/`$130`-`$132`
 soft-limit machinery. `move_axis`/`jog` reject a target outside an axis's `[min, max]`
 outright (nothing is sent); a `feed_rate` above its `max_velocity` is clamped down to
-it instead. `set_setting` clamps a `$110`-`$117` (max rate) or `$120`-`$127`
-(acceleration) write the same way, which is what keeps a rapid (G0) move - which has
-no `F` word of its own to clamp - within the same ceiling: G0's actual rate comes from
-the max-rate setting, so bounding the setting bounds every rapid too. An axis absent
-from the config is unrestricted; `MHS_LIMITS_CONFIG` unset means no axis is
-restricted at all - a warning is logged at startup either way so that's never silent.
+it instead. The range is in *machine* coordinates, in mm: `move_axis` still takes work
+coordinates, but works out the machine position, checks that, and sends that same number
+(G53). See _motion_words() for what it refuses because it can't be checked.
 
-Known gaps (PLAN.md item 31; `.../reference` states them to clients): a max-rate or
-acceleration setting already above its ceiling is left alone, so rapids run at it; and
-position checks assume millimetres and no work offset.
+Rapids (G0) have no `F` word. grblHAL caps them, like every move, at `$110`-`$117` (max
+rate) and `$120`-`$127` (acceleration), so the ceilings hold only if those settings are
+within them. Startup refuses if one is above its ceiling, as does every reconnect, rather
+than rewriting the board's settings unasked; writes to them are clamped, and `$RST`
+(back to defaults) is refused. An axis absent from the config is unrestricted;
+`MHS_LIMITS_CONFIG` unset means no axis is restricted at all - a warning is logged at
+startup either way so that's never silent.
+
+Not covered: positions in raw G-code (`run_gcode_line`, `run_gcode_program`), and
+anything already stored on the controller and run from there (`$F=`, macros).
 """
 
 from __future__ import annotations
@@ -80,6 +84,7 @@ import logging
 import os
 import re
 import secrets
+import sys
 from pathlib import Path
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -89,7 +94,7 @@ from mcp.server.fastmcp import Context, FastMCP
 from pydantic import AnyUrl
 
 from .grbl_link import GrblCommandError, GrblLink, GrblLinkError, GrblStatus, REALTIME_BYTES
-from .limits import LimitsConfig
+from .limits import LimitExceeded, LimitsConfig
 from .ownership import ControlRegistry
 from .ports import validate_device_id
 from .reference import Action, first_sentence, read_operator_notes, render_reference, signature
@@ -103,6 +108,7 @@ from .parsing import (
     parse_setting_description,
     parse_settings_dump,
     parse_spindles,
+    parse_work_frame,
 )
 
 logger = logging.getLogger("mhs2core")
@@ -147,11 +153,13 @@ MAX_TRAVEL_SETTING_BASE = 130
 
 # core/settings.h: Setting_SoftLimitsEnable / Setting_HardLimitsEnable /
 # Setting_HomingEnable. $21 and $22 are bitfields whose bit 0 is the enable bit.
+SETTING_REPORT_INCHES = 13
 SETTING_SOFT_LIMITS_ENABLE = 20
 SETTING_HARD_LIMITS_ENABLE = 21
 SETTING_HOMING_ENABLE = 22
 
-_SETTING_WRITE_RE = re.compile(r"^\$(\d+)=(.*)$")
+# How core reads a setting id or value (read_float()): a leading number, the rest ignored.
+_LEADING_NUMBER_RE = re.compile(r"[+-]?(\d+\.?\d*|\.\d+)")
 
 # Sessions subscribed to each resource URI. Only STATE_URI ever has subscribers in this
 # slice. Module-level, like `mcp` itself below: over stdio there is exactly one client
@@ -163,6 +171,7 @@ _poll_task: asyncio.Task | None = None
 # The link, for the post-reconnect identity check (GrblLink's connection hook has no
 # request context), and why the link was closed if that check failed.
 _active_link: GrblLink | None = None
+_active_limits = LimitsConfig(axes={})
 _identity_error: str | None = None
 
 
@@ -221,7 +230,7 @@ async def _read_auto_report_interval_when_idle(link: GrblLink, timeout: float) -
 
 @asynccontextmanager
 async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
-    global _active_link, _identity_error
+    global _active_link, _active_limits, _identity_error
     validate_device_id(DEVICE_ID)
     port = os.environ.get("MHS_SERIAL_PORT")
     if not port:
@@ -260,9 +269,15 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         if problem:
             await link.close()
             raise RuntimeError(f"{DEVICE_ID}: {problem} - refusing to start")
-    _identity_error = None
-    _active_link = link
     interval = await _read_auto_report_interval_when_idle(link, STARTUP_IDLE_WAIT_S)
+    if limits.axes:
+        problem = limits_problem(parse_settings_dump(await link.send_command("$$")), limits)
+        if problem:
+            await link.close()
+            raise RuntimeError(f"{DEVICE_ID}: {problem} - refusing to start")
+    # Only now, so the hook for the first connection doesn't repeat the checks above.
+    _identity_error = None
+    _active_link, _active_limits = link, limits
     app_ctx = AppContext(link=link, hw_auto_report_active=interval > 0, limits=limits)
     if app_ctx.hw_auto_report_active:
         logger.info("$481=%d already set - using grblHAL's own auto-report push", interval)
@@ -277,6 +292,57 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
         await link.close()
 
 
+_exit_if_startup_fails = False  # set by main(): only a server process may be ended
+
+
+@asynccontextmanager
+async def _lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
+    """app_lifespan(), ending the process if startup fails. Raising isn't enough: by then
+    the SDK has a thread blocked reading stdin, so the process stayed alive for as long as
+    the client kept the pipe open, with the reason never shown."""
+    startup = app_lifespan(server)
+    try:
+        app_ctx = await startup.__aenter__()
+    except Exception as e:
+        logger.error("startup failed: %s", e)
+        if _exit_if_startup_fails:
+            sys.stderr.flush()
+            os._exit(1)
+        raise
+    try:
+        yield app_ctx
+    finally:
+        await startup.__aexit__(None, None, None)
+
+
+def limits_problem(settings: dict[int, str], limits: LimitsConfig) -> str | None:
+    """None if the controller's settings let MHS_LIMITS_CONFIG hold, otherwise what doesn't.
+    grblHAL itself caps every move, rapids included, at `$110+`/`$120+`; so those have to be
+    at or below the ceilings, and mhs2core won't rewrite the board's settings on its own.
+    `$13` has to be off because positions are reported, and compared, in mm. Pure."""
+    problems = []
+    for axis, configured in limits.axes.items():
+        if axis not in AXIS_LETTERS:
+            continue
+        index = AXIS_LETTERS.index(axis)
+        for base, ceiling in (
+            (MAX_RATE_SETTING_BASE, configured.max_velocity),
+            (ACCELERATION_SETTING_BASE, configured.max_acceleration),
+        ):
+            value = _setting_float(settings, base + index)
+            if value is not None and value > ceiling:
+                problems.append(f"${base + index}={value:g} is above {axis}'s ceiling of {ceiling:g}")
+    if limits.axes and _setting_float(settings, SETTING_REPORT_INCHES):
+        problems.append("$13 is on, so positions are reported in inches")
+    if not problems:
+        return None
+    return (
+        f"the controller's settings don't fit MHS_LIMITS_CONFIG: {'; '.join(problems)}. Change them on "
+        "the controller (for example with set_setting, starting mhs2core once without "
+        "MHS_LIMITS_CONFIG) or change the config"
+    )
+
+
 def check_driver(info_tags: dict[str, str], expected: str) -> str | None:
     """None if `$I`'s `[DRIVER:...]` names the expected MCU (e.g. "RP2350" matches
     "RP2350@150MHz", case-insensitively), otherwise what's wrong. Pure; unit-tested."""
@@ -288,28 +354,48 @@ def check_driver(info_tags: dict[str, str], expected: str) -> str | None:
     return None
 
 
-async def _verify_identity_after_reconnect(link: GrblLink) -> None:
-    """After a reconnect, check MHS_EXPECT_DRIVER again: a board that was re-flashed
-    comes back through exactly this path. On a mismatch, close the link (it will not
-    reconnect) and record why, so .../state reports it and nothing is sent to it."""
-    global _identity_error
-    for attempt in range(IDENTITY_RETRIES):
-        try:
-            info = parse_bracket_lines(await link.send_command("$I"))
-            break
-        except (GrblCommandError, GrblLinkError):
-            if attempt == IDENTITY_RETRIES - 1 or not link.connected:
-                return  # dropped again; the next reconnect checks again
-            await asyncio.sleep(0.5)
-    problem = check_driver(info, EXPECT_DRIVER)
+async def _verify_after_reconnect(link: GrblLink, limits: LimitsConfig) -> None:
+    """After a reconnect, repeat startup's checks: a board that was re-flashed comes back
+    through exactly this path, possibly with default settings. If one fails, close the
+    link (it will not reconnect) and record why, so .../state reports it and nothing is
+    sent to it."""
+    problem = await _driver_problem(link) if EXPECT_DRIVER else None
+    if problem is None and limits.axes:
+        problem = await _limits_problem_when_idle(link, limits)
     if problem:
+        global _identity_error
         _identity_error = f"{problem} - link closed after reconnect"
         logger.error("%s: %s", DEVICE_ID, _identity_error)
         await link.close()
         await _notify_state_subscribers(GrblStatus(state="Disconnected"))
 
 
-mcp = FastMCP("mhs2core", lifespan=app_lifespan)
+async def _limits_problem_when_idle(link: GrblLink, limits: LimitsConfig) -> str | None:
+    """limits_problem() on a link that just reconnected. grblHAL refuses `$$` while moving;
+    then this waits, however long that takes, rather than closing the link and with it the
+    only way to send an emergency stop."""
+    while link.connected:
+        try:
+            return limits_problem(parse_settings_dump(await link.send_command("$$")), limits)
+        except (GrblCommandError, GrblLinkError) as e:
+            logger.info("can't check the controller's settings against MHS_LIMITS_CONFIG yet: %s", e)
+            await asyncio.sleep(1)
+    return None  # dropped again; the next reconnect checks again
+
+
+async def _driver_problem(link: GrblLink) -> str | None:
+    for attempt in range(IDENTITY_RETRIES):
+        try:
+            info = parse_bracket_lines(await link.send_command("$I"))
+            break
+        except (GrblCommandError, GrblLinkError):
+            if attempt == IDENTITY_RETRIES - 1 or not link.connected:
+                return None  # dropped again; the next reconnect checks again
+            await asyncio.sleep(0.5)
+    return check_driver(info, EXPECT_DRIVER)
+
+
+mcp = FastMCP("mhs2core", lifespan=_lifespan)
 
 # mcp 1.x's low-level Server.get_capabilities() hardcodes resources.subscribe=False
 # regardless of whether a subscribe_resource() handler is registered underneath -
@@ -357,8 +443,8 @@ async def _on_connection_change(connected: bool) -> None:
     """
     if connected:
         logger.info("reconnected to %s", DEVICE_ID)
-        if EXPECT_DRIVER and _active_link is not None:
-            asyncio.create_task(_verify_identity_after_reconnect(_active_link))
+        if _active_link is not None and (EXPECT_DRIVER or _active_limits.axes):
+            asyncio.create_task(_verify_after_reconnect(_active_link, _active_limits))
     else:
         logger.warning("disconnected from %s", DEVICE_ID)
         await _notify_state_subscribers(GrblStatus(state="Disconnected"))
@@ -460,19 +546,61 @@ def _limits(ctx: Context) -> LimitsConfig:
     return ctx.request_context.lifespan_context.limits
 
 
-async def _resolve_relative_target(link: GrblLink, axis: str, distance: float) -> float:
-    """Current machine position for `axis`, plus `distance` - what a *relative*
-    move_axis()/jog() call needs to check against MHS_LIMITS_CONFIG before sending
-    anything: a relative move is against wherever the machine currently is, not a
-    cached position, so this always asks the controller fresh."""
-    status = await link.request_status()
+def _mm(value: float) -> float:
+    """Rounded to what goes on the wire, so what is checked is exactly what is sent."""
+    return round(float(value), 4)
+
+
+def _word(axis: str, value: float) -> str:
+    """An axis word in plain decimals: core doesn't read exponents (`X1e-05`)."""
+    return f"{axis}{_mm(value):.4f}"
+
+
+async def _motion_words(link: GrblLink, limits: LimitsConfig, axis: str, value: float, relative: bool) -> str:
+    """The words that move `axis` to (or by) `value` mm, whatever units, distance mode or
+    work offset are active, having checked the result against MHS_LIMITS_CONFIG.
+
+    For an axis with limits, this works out the target in machine coordinates, checks it
+    and sends that same number with G53. So a wrong idea of the offset, or one changed a
+    moment later, can't take the machine out of range.
+    """
+    if not limits.axes:
+        return f"G21 {'G91' if relative else 'G90'} {_word(axis, value)}"
+    frame = parse_work_frame(await link.send_command("$G"), await link.send_command("$#"))
+    if frame.scaling:
+        raise ValueError("G51 scaling is active, so the limits can't be checked - cancel it with G50")
+    if frame.rotation:  # moves other axes than the one named
+        raise ValueError("the active coordinate system is rotated, so the limits can't be checked")
+    if axis not in limits.axes:
+        return f"G21 {'G91' if relative else 'G90'} {_word(axis, value)}"
     index = AXIS_LETTERS.index(axis)
-    if status.machine_position is None or index >= len(status.machine_position):
+    if relative:
+        start = await _position_at_rest(link)
+    else:
+        start = frame.offsets
+    if index >= len(start):
+        raise ValueError(f"no current position or offset available for axis {axis!r}; cannot check its limits")
+    target = _mm(start[index] + value)
+    limits.check_position(axis, target)
+    return f"G21 G90 G53 {_word(axis, target)}"
+
+
+async def _position_at_rest(link: GrblLink) -> list[float]:
+    """Where a relative move would start from. That is the end of the last queued move, which
+    grblHAL doesn't report: while moving it only reports the position right now. So the
+    machine has to be Idle, and G4 P0 makes sure nothing accepted is still about to start."""
+    status = await link.request_status()
+    if status.state == "Idle":
+        await link.send_command("G4 P0")
+        status = await link.request_status()
+    if status.state != "Idle":
         raise ValueError(
-            f"no current position available for axis {axis!r}; cannot check a "
-            "relative move against configured limits"
+            f"the machine is in state {status.state}, not Idle, so where a relative move would end can't "
+            "be checked against the configured limits - wait for Idle, or use an absolute target"
         )
-    return status.machine_position[index] + distance
+    if status.machine_position is None:
+        raise ValueError("the controller reports no machine position ($10); cannot check a relative move")
+    return status.machine_position
 
 
 def _axis_for_setting(base: int, setting_id: int) -> str | None:
@@ -489,16 +617,35 @@ def _clamp_setting_line(line: str, limits: LimitsConfig) -> str:
     """If `line` is a `$<n>=<value>` write to a per-axis max-rate ($110-$117) or
     acceleration ($120-$127) setting with a configured ceiling, return the line
     with its value clamped down to that ceiling; otherwise return `line` unchanged.
+    Raises LimitExceeded for the `$` commands that would undo the limits another way.
 
     Shared by every path that can put a raw line on the wire - run_gcode_line(),
     run_gcode_program(), and set_setting() itself - so MHS_LIMITS_CONFIG's velocity/
     acceleration ceiling can't be bypassed just by writing the setting as a plain
     G-code-style line instead of going through set_setting()'s structured form.
+
+    Reads the line the way core does (system_execute_line(), read_float()): spaces before
+    the `=` don't count, and anything after a leading number is ignored. An exact match on
+    `$110=<number>` let `$ 110=9999` and `$110=9999;x` through (PLAN.md item 31).
     """
-    m = _SETTING_WRITE_RE.match(line.strip())
-    if not m:
+    name, equals, value = line.strip().partition("=")
+    if not limits.axes or not equals or not name.startswith("$"):
         return line
-    setting_id, value = int(m.group(1)), m.group(2)
+    name = name[1:].replace(" ", "").upper()
+    if name == "RST" and not value.startswith("#"):  # `$RST=#` only clears offsets
+        raise LimitExceeded(
+            "$RST would put the controller's settings back to defaults, which may be above "
+            "MHS_LIMITS_CONFIG's ceilings - refused while limits are configured"
+        )
+    number, setting = _LEADING_NUMBER_RE.match(value.lstrip()), _LEADING_NUMBER_RE.match(name)
+    if number is None or setting is None or not float(setting[0]).is_integer():
+        return line  # let the controller's own parser reject it
+    setting_id, wanted = int(float(setting[0])), float(number[0])
+    if setting_id == SETTING_REPORT_INCHES and wanted:
+        raise LimitExceeded(
+            "$13 would make the controller report positions in inches, and MHS_LIMITS_CONFIG is "
+            "checked in mm - refused while limits are configured"
+        )
     axis = _axis_for_setting(MAX_RATE_SETTING_BASE, setting_id)
     clamp = limits.clamp_velocity
     if axis is None:
@@ -506,11 +653,7 @@ def _clamp_setting_line(line: str, limits: LimitsConfig) -> str:
         clamp = limits.clamp_acceleration
     if axis is None or axis not in limits.axes:
         return line  # not a per-axis rate/accel setting, or no ceiling configured for it
-    try:
-        clamped = clamp(axis, float(value))
-    except ValueError:
-        return line  # not a plain number - let the controller's own parser reject it
-    return f"${setting_id}={clamped}"
+    return f"${setting_id}={clamp(axis, wanted)}"
 
 
 def _check_device(device_id: str) -> None:
@@ -748,7 +891,7 @@ def _describe_machine(caps: dict) -> str:
             if axis["max_rate"] is not None and axis["max_rate"] > axis["mhs_limits"]["max_velocity"]
         ]
         if faster:
-            sentences.append(
+            sentences.append(  # startup refuses this, but it can be changed from elsewhere
                 f"The controller's own max rate is higher for {', '.join(faster)}, so rapids and "
                 "raw G-code can exceed that speed."
             )
@@ -1065,17 +1208,20 @@ async def move_axis(
     mode: str = "absolute",
     feed_rate: float | None = None,
 ) -> str:
-    """Move one axis. `mode` is "absolute" or "relative".
+    """Move one axis, in mm. `mode` is "absolute" or "relative".
 
-    A rapid (G0) move if `feed_rate` is omitted, otherwise a feed move (G1) at that
-    rate. Sends G90/G91 first so the result doesn't depend on whatever distance mode
-    was last left in.
+    An absolute `target` is a position in the active work coordinate system (G54-G59,
+    G92 and tool offsets apply). A rapid (G0) move if `feed_rate` (mm/min) is omitted,
+    otherwise a feed move (G1) at that rate.
 
-    The resulting position is checked against MHS_LIMITS_CONFIG before anything is
-    sent: outside the configured [min, max] for this axis, the move is rejected
-    outright (a relative move is resolved against a fresh status read first, since
-    it's relative to wherever the machine currently is). A `feed_rate` above the
-    configured max_velocity is clamped down to it rather than rejected. See this
+    The result doesn't depend on whatever units or distance mode were last left in. Like
+    any G-code, it changes them: the controller is in G21 (mm) afterwards, and in G90 or G91.
+
+    With MHS_LIMITS_CONFIG, the resulting *machine* position is checked before anything
+    is sent: outside the configured [min, max] for this axis, the move is rejected
+    outright. A relative move on a limited axis needs the machine Idle. Nothing moves
+    while scaling (G51) or a rotated coordinate system is active. A `feed_rate` above
+    the configured max_velocity is clamped down to it rather than rejected. See this
     module's docstring ("Per-axis limits").
     """
     _control.require(ctx.request_context.session)
@@ -1086,14 +1232,11 @@ async def move_axis(
         raise ValueError('mode must be "absolute" or "relative"')
     link = _link(ctx)
     limits = _limits(ctx)
-    resulting_position = target if mode == "absolute" else await _resolve_relative_target(link, axis, target)
-    limits.check_position(axis, resulting_position)
-    distance_mode = "G90" if mode == "absolute" else "G91"
+    words = await _motion_words(link, limits, axis, target, relative=mode == "relative")
     if feed_rate is None:
-        line = f"{distance_mode} G0 {axis}{target}"
+        line = f"G0 {words}"
     else:
-        feed_rate = limits.clamp_velocity(axis, feed_rate)
-        line = f"{distance_mode} G1 {axis}{target} F{feed_rate}"
+        line = f"G1 {words} {_word('F', limits.clamp_velocity(axis, feed_rate))}"
     await link.send_command(line)
     return "ok"
 
@@ -1119,7 +1262,7 @@ async def home(ctx: Context, axes: str | None = None) -> str:
 
 @mcp.tool()
 async def jog(axis: str, distance: float, feed_rate: float, ctx: Context) -> str:
-    """Jog one axis by `distance` (relative, signed) at `feed_rate`.
+    """Jog one axis by `distance` mm (relative, signed) at `feed_rate` mm/min.
 
     Uses grblHAL's dedicated jog mode (`$J=`), not a plain G1 move via move_axis:
     interruptible mid-move with send_realtime_command(cmd="jog_cancel") without
@@ -1135,10 +1278,10 @@ async def jog(axis: str, distance: float, feed_rate: float, ctx: Context) -> str
     Idle. Check device://{id}/state (or just wait) before issuing one of those right
     after a jog if the distance/feed rate might leave the move still in flight.
 
-    The resulting position is checked against MHS_LIMITS_CONFIG before anything is
-    sent (resolved against a fresh status read, since a jog distance is always
-    relative to wherever the machine currently is) - outside the configured
-    [min, max] for this axis, the jog is rejected outright. `feed_rate` above the
+    The resulting machine position is checked against MHS_LIMITS_CONFIG before anything
+    is sent - outside the configured [min, max] for this axis, the jog is rejected
+    outright. On a limited axis the machine has to be Idle, so jogs can't be queued up
+    there. `feed_rate` above the
     configured max_velocity is clamped down to it rather than rejected. See this
     module's docstring ("Per-axis limits").
     """
@@ -1148,10 +1291,8 @@ async def jog(axis: str, distance: float, feed_rate: float, ctx: Context) -> str
         raise ValueError(f"unknown axis {axis!r}; expected one of {AXIS_LETTERS}")
     link = _link(ctx)
     limits = _limits(ctx)
-    resulting_position = await _resolve_relative_target(link, axis, distance)
-    limits.check_position(axis, resulting_position)
-    feed_rate = limits.clamp_velocity(axis, feed_rate)
-    await link.send_command(f"$J=G91 {axis}{distance} F{feed_rate}")
+    words = await _motion_words(link, limits, axis, distance, relative=True)
+    await link.send_command(f"$J={words} {_word('F', limits.clamp_velocity(axis, feed_rate))}")
     return "ok"
 
 
@@ -1236,6 +1377,8 @@ async def enable_native_auto_report(ms: int, ctx: Context) -> str:
 
 
 def main() -> None:
+    global _exit_if_startup_fails
+    _exit_if_startup_fails = True
     mcp.run()
 
 

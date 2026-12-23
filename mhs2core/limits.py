@@ -10,7 +10,7 @@ command that would violate a configured limit never reaches the serial link at a
 
 Two different responses, deliberately not the same:
 
-- **Position** (`min`/`max`) is a hard boundary - a target outside it is *rejected*
+- **Position** (`min`/`max`) is a hard boundary, in machine coordinates and mm - a target outside it is *rejected*
   (`LimitExceeded`, a `ValueError`), same as an unknown axis letter already was.
 - **Velocity** (`max_velocity`) and **acceleration** (`max_acceleration`) are
   ceilings - a request above one is *clamped down to it* silently, not rejected.

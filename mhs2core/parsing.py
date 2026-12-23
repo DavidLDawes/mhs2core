@@ -7,8 +7,9 @@ command's terminating `ok` (see grbl_link.py) and turns them into plain data.
 from __future__ import annotations
 
 import re
+from dataclasses import dataclass
 
-_BRACKET_RE = re.compile(r"^\[([A-Za-z0-9_]+):(.*)\]$")
+_BRACKET_RE = re.compile(r"^\[([A-Za-z0-9_.]+):(.*)\]$")
 _SETTING_RE = re.compile(r"^\$(\d+)=(.*)$")
 
 
@@ -49,6 +50,44 @@ def parse_setting_description(lines: list[str]) -> str | None:
 
 
 _AUX_FUNCTION_RE = re.compile(r"^Aux (in|out) (\d+)$")
+
+
+@dataclass(frozen=True)
+class WorkFrame:
+    """How the controller currently turns an axis word into a machine position."""
+
+    offsets: list[float]  # per axis: machine = work + offset
+    scaling: bool  # G51: multiplies every axis word, even under G53
+    rotation: float  # degrees, of the active coordinate system
+
+
+def parse_work_frame(modes: list[str], parameters: list[str]) -> WorkFrame:
+    """From `$G`'s `[GC:...]` and `$#`'s output: the active coordinate system (G54-G59.3),
+    plus G92, plus the tool length offset - the sum core's gc_get_offset() uses. Values are
+    in the units `$13` selects. Raises ValueError if anything needed is missing, since a
+    caller checking a limit must not guess."""
+    words = parse_bracket_lines(modes).get("GC", "").split()
+    active = next((w for w in words if re.fullmatch(r"G5[4-9](\.[1-3])?", w)), None)
+    tags = parse_bracket_lines(parameters)
+    if active is None or active not in tags or "G92" not in tags:
+        raise ValueError("the controller did not report its active work offset ($G, $#)")
+
+    def numbers(text: str) -> list[float]:
+        return [float(v) for v in text.split(",")]
+
+    # a build with rotation support appends it: [G54:0.000,0.000,0.000:30.00]
+    position, _, rotation = tags[active].partition(":")
+    offsets = [a + b for a, b in zip(numbers(position), numbers(tags["G92"]), strict=True)]
+    tool = numbers(tags.get("TLO", "0"))
+    if len(tool) == len(offsets):
+        offsets = [a + b for a, b in zip(offsets, tool)]
+    elif any(tool):  # a build that reports one axis' offset, without saying which
+        raise ValueError("a tool length offset is active, but the controller doesn't say on which axis")
+    return WorkFrame(
+        offsets=offsets,
+        scaling="G51" in tags or any(w.startswith("G51") for w in words),
+        rotation=float(rotation or 0),
+    )
 
 
 def parse_aux_ports(lines: list[str]) -> dict[str, list[dict]]:

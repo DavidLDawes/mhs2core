@@ -42,8 +42,9 @@ def test_mhs_limits_are_attributed_to_mhs2core_with_their_gaps():
     assert "| X | Position | 0 to 20 mm | mhs2core" in text
     assert "**nobody**" in rows(text, "Y")[0]
     assert "does not check positions in `run_gcode_line`" in text
-    assert "`G92`" in text and "`G20`" in text
-    # $110 is 500 and $120 is 10 on this board: both above the configured 200 and 5.
+    assert "stored on the controller" in text
+    # $110 is 500 and $120 is 10 on this board: both above the configured 200 and 5. The
+    # server refuses to start like that, but they can still be changed from elsewhere.
     assert "X's controller speed setting (500) is above mhs2core's ceiling (200)" in text
     assert "X's controller acceleration setting (10) is above mhs2core's ceiling (5)" in text
 

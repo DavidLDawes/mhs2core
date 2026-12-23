@@ -462,13 +462,18 @@ class GrblLink:
         """Hold the line channel for one command: write `line`, yield it for its caller to
         await replies on, and on the way out - however that happens, including
         cancellation - keep track of a reply that is still owed."""
+        line = line.rstrip("\r\n")
+        if "\n" in line or "\r" in line:
+            # Each line gets its own reply, so a second one would go to the next command -
+            # and it would skip whatever was checked about the first.
+            raise ValueError("one line at a time: the text contains a line break")
         async with self._cmd_lock:
             await self._wait_for_owed_reply(line, deadline)
             if not self.connected or self._writer is None:
                 raise GrblLinkError("not connected")
             cmd = self._current = _Command(line)
             try:
-                self._writer.write((line.rstrip("\r\n") + "\n").encode())
+                self._writer.write((line + "\n").encode())
                 yield cmd
             finally:
                 if cmd.answered:
