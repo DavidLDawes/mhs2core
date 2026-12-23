@@ -56,6 +56,7 @@ import asyncio
 import functools
 import json
 import logging
+import math
 import os
 import re
 import secrets
@@ -468,10 +469,12 @@ class Machine:
             }
         job = Job(id=secrets.token_hex(8), lines=lines)
         self._jobs[job.id] = job
-        self._spawn(self._run_job(job, on_progress))
+        self._spawn(self._run_job(job, on_progress, self._link.interruptions))
         return {"job_id": job.id, "file": file, "lines": len(lines), "status": "started"}
 
-    async def _run_job(self, job: Job, on_progress: Callable[[int, int], Awaitable[None]] | None) -> None:
+    async def _run_job(
+        self, job: Job, on_progress: Callable[[int, int], Awaitable[None]] | None, since: int
+    ) -> None:
         """Stream a job's lines, already checked against the limits, one at a time.
 
         Whatever goes wrong here ends the job as "failed": nobody awaits this task, so an
@@ -481,7 +484,7 @@ class Machine:
             if job.state == "cancelled":
                 return
             try:
-                await self._link.send_command(line)
+                await self._link.send_command(line, since=since)
             except Exception as e:
                 job.state = "failed"
                 job.error = str(e)
@@ -501,18 +504,21 @@ class Machine:
         axis = _known_axis(axis)
         if mode not in ("absolute", "relative"):
             raise ValueError('mode must be "absolute" or "relative"')
+        since = self._link.interruptions
         words = await _motion_words(self._link, self.limits, axis, target, relative=mode == "relative")
         if feed_rate is None:
             line = f"G0 {words}"
         else:
             line = f"G1 {words} {_word('F', self.limits.clamp_velocity(axis, feed_rate))}"
-        await self._link.send_command(line)
+        await self._link.send_command(line, since=since)
 
     @gated
     async def jog(self, caller: object, axis: str, distance: float, feed_rate: float) -> None:
         axis = _known_axis(axis)
+        since = self._link.interruptions
         words = await _motion_words(self._link, self.limits, axis, distance, relative=True)
-        await self._link.send_command(f"$J={words} {_word('F', self.limits.clamp_velocity(axis, feed_rate))}")
+        line = f"$J={words} {_word('F', self.limits.clamp_velocity(axis, feed_rate))}"
+        await self._link.send_command(line, since=since)
 
     @gated
     async def home(self, caller: object, axes: str | None = None) -> None:
@@ -657,7 +663,10 @@ async def _driver_problem(link: GrblLink, expected: str) -> str | None:
 
 def _mm(value: float) -> float:
     """Rounded to what goes on the wire, so what is checked is exactly what is sent."""
-    return round(float(value), 4)
+    value = float(value)
+    if not math.isfinite(value):  # every comparison with NaN is false, so it would pass any limit
+        raise ValueError(f"{value} is not a position, distance or rate")
+    return round(value, 4)
 
 
 def _word(axis: str, value: float) -> str:

@@ -136,6 +136,11 @@ Ten files, one responsibility each:
   answered), or a greeting 200 ms after a USB connection opens (it still will be).
   `_banner_means_reset()` tells them apart. The simulator doesn't send the greeting this
   way, so test changes here on a board (`scripts/late_reply_test.py`, which moves nothing).
+- **A stop also ends what hasn't been sent yet.** grblHAL accepts motion again right after a
+  reset, so a move queued behind the line the stop killed used to run (item 32). `_exchange()`
+  refuses a line if `GrblLink.interruptions` changed since its operation began. An operation in
+  `operations.py` that sends several lines has to note `interruptions` first and pass it as
+  `since=` with the line that moves something. `scripts/stop_test.py` checks it.
 - Scope honestly. `home`'s selective-axis support and the `.../state` subscribe path are
   deliberately thinner than the full design in `MHS-PROPOSAL.md` - each says so in its own
   docstring, with a pointer to what's deferred and why. `capabilities` documents the one
@@ -255,8 +260,8 @@ Ten files, one responsibility each:
   test that logic, only `scripts/*.py` below do, for confirming the real firmware's
   actual behavior rather than this project's own code.
 - `scripts/*.py` take a port argument: `COM6` for the Pico, or `socket://127.0.0.1:<port>`
-  for grblHAL/Simulator. Eight of them (`smoke`, `ownership`, `subscribe`, `program`,
-  `confirm`, `limits`, `startup_while_moving`, `late_reply`) also run against a pinned Simulator in CI via
+  for grblHAL/Simulator. Nine of them (`smoke`, `ownership`, `subscribe`, `program`,
+  `confirm`, `limits`, `startup_while_moving`, `late_reply`, `stop`) also run against a pinned Simulator in CI via
   `scripts/simulator_suite.sh` (Linux/macOS/Docker; see its header for the flags and
   gotchas). A simulator pass is **not** a hardware pass: `reconnect_test.py` and
   `native_autoreport_test.py` can only pass on the Pico (the Simulator can't reboot), and

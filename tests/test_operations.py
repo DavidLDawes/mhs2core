@@ -15,7 +15,7 @@ import pytest
 
 from mhs2core import operations
 from mhs2core.capabilities import ACCELERATION_SETTING_BASE, MAX_RATE_SETTING_BASE
-from mhs2core.grbl_link import GrblStatus
+from mhs2core.grbl_link import GrblLinkError, GrblStatus
 from mhs2core.limits import LimitExceeded, LimitsConfig
 from mhs2core.operations import (
     GATED_OPERATIONS,
@@ -226,6 +226,7 @@ class RecordingLink:
     """Accepts everything and remembers it."""
 
     connected = True
+    interruptions = 0
     resolved = None
     port = "FAKE"
 
@@ -238,13 +239,16 @@ class RecordingLink:
     async def close(self):
         self.closed, self.connected = True, False
 
-    async def send_command(self, line, **kwargs):
+    async def send_command(self, line, since=None, **kwargs):
         if self.fail:
             raise self.fail
+        if since is not None and since != self.interruptions:
+            raise GrblLinkError(f"{line!r} was not sent")
         self.sent.append(line)
         return self.replies.get(line, [])
 
     async def send_realtime(self, cmd):
+        self.interruptions += cmd == "reset"
         self.sent.append(cmd)
 
     async def request_status(self, timeout=3.0):
@@ -319,6 +323,48 @@ async def test_a_failing_progress_callback_does_not_stop_the_program():
     started = await machine.run_gcode_program("me", program="G4 P0\n" * 4, on_progress=on_progress)
     assert (await finished(machine, started["job_id"]))["state"] == "completed"
     assert calls == [(1, 4), (2, 4)]
+
+
+@pytest.mark.asyncio
+async def test_an_emergency_stop_between_two_lines_ends_the_program():
+    """Seen on a Pico 2: it carried on, moved the axis and said "completed" (item 32)."""
+    link = RecordingLink()
+    machine = machine_on(link)
+
+    async def stop_after_the_first_line(sent, total):
+        if sent == 1:
+            await machine.emergency_stop()
+
+    started = await machine.run_gcode_program("me", "G21\nG0 X2", on_progress=stop_after_the_first_line)
+    job = await finished(machine, started["job_id"])
+    assert (job["state"], link.sent) == ("failed", ["G21", "reset"])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("move", [("move_axis", "X", 5.0, "relative"), ("move_axis", "X", 5.0), ("jog", "X", 5.0, 100.0)])
+async def test_an_emergency_stop_while_a_move_is_being_checked_ends_it(move):
+    link = RecordingLink(replies={"$G": ["[GC:G0 G54 G21 G90 G50]"], "$#": ["[G54:0,0,0]", "[G92:0,0,0]", "[TLO:0,0,0]"]})
+    machine = machine_on(link, make_config())
+    answer = link.send_command
+
+    async def stop_during_the_check(line, **kwargs):
+        if line == "$#":
+            await machine.emergency_stop()
+        return await answer(line, **kwargs)
+
+    link.send_command = stop_during_the_check
+    with pytest.raises(GrblLinkError, match="was not sent"):
+        await getattr(machine, move[0])("me", *move[1:])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+async def test_a_target_that_is_not_a_number_is_refused(value):
+    link = RecordingLink(replies={"$G": ["[GC:G0 G54 G21 G90 G50]"], "$#": ["[G54:0,0,0]", "[G92:0,0,0]", "[TLO:0,0,0]"]})
+    for limits in (make_config(), None):
+        with pytest.raises(ValueError, match="not a position"):
+            await machine_on(link, limits).move_axis("me", "X", value)
+    assert not any("G0" in line for line in link.sent)
 
 
 @pytest.mark.asyncio
