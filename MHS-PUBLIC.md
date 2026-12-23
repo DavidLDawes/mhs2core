@@ -84,8 +84,8 @@ From reading the code, also relevant to moving machinery:
 |---|---|---|
 | Controlled through MCP | Yes | None known |
 | CLI and code files | `run_gcode_program` covers chained motion | No scripting path with our safeguards while the server holds the port (item 29) |
-| Reference file | `capabilities`, including a generated description | Not one document; no setpoints/actions/limits split (item 27) |
-| Natural-language tags | None | An operator can't record "the clamp sits at X40" (item 27) |
+| Reference file | `reference`: one generated document, with who enforces each limit | Our own layout; theirs isn't published |
+| Natural-language tags | Operator notes in `reference` (`MHS_OPERATOR_NOTES`) | One free-text file, not per-feature tags; no agent interview |
 | Declared, device-enforced limits | `MHS_LIMITS_CONFIG`, plus grblHAL's own | Position isn't checked inside raw G-code (documented) |
 | Emergency stop | Own tool, never gated | None known |
 | `read`/`write` primitives | Resources and tools | Unknown until the spec is out; don't guess |

@@ -66,6 +66,10 @@ no `F` word of its own to clamp - within the same ceiling: G0's actual rate come
 the max-rate setting, so bounding the setting bounds every rapid too. An axis absent
 from the config is unrestricted; `MHS_LIMITS_CONFIG` unset means no axis is
 restricted at all - a warning is logged at startup either way so that's never silent.
+
+Known gaps (PLAN.md item 31; `.../reference` states them to clients): a max-rate or
+acceleration setting already above its ceiling is left alone, so rapids run at it; and
+position checks assume millimetres and no work offset.
 """
 
 from __future__ import annotations
@@ -88,6 +92,7 @@ from .grbl_link import GrblCommandError, GrblLink, GrblLinkError, GrblStatus, RE
 from .limits import LimitsConfig
 from .ownership import ControlRegistry
 from .ports import validate_device_id
+from .reference import Action, first_sentence, read_operator_notes, render_reference, signature
 from .parsing import (
     parse_alarm_catalog,
     parse_aux_ports,
@@ -112,11 +117,19 @@ HOMING_TIMEOUT_S = float(os.environ.get("MHS_HOMING_TIMEOUT_S", "300"))
 PROGRAM_DIR = os.environ.get("MHS_PROGRAM_DIR")  # unset: run_gcode_program(file=) disabled
 PROGRAM_MAX_BYTES = int(os.environ.get("MHS_PROGRAM_MAX_BYTES", str(10 * 1024 * 1024)))
 LIMITS_CONFIG_PATH = os.environ.get("MHS_LIMITS_CONFIG")
+OPERATOR_NOTES_PATH = os.environ.get("MHS_OPERATOR_NOTES")  # free text for .../reference
 EXPECT_DRIVER = os.environ.get("MHS_EXPECT_DRIVER") or None  # e.g. "RP2350"
 IDENTITY_RETRIES = 3
 
 # Who may currently call the motion/reboot-commanding tools - see ownership.py.
 _control = ControlRegistry(timeout_s=CLAIM_TIMEOUT_S)
+
+# The tools that call _control.require(), for .../reference to list. A test checks this
+# against the tools' code, so it can't drift.
+GATED_TOOLS = frozenset({
+    "run_gcode_line", "set_setting", "run_gcode_program", "move_axis", "home", "jog",
+    "enable_native_auto_report",
+})
 
 # Standard grblHAL axis letter order; $100..$107 (steps-per-mm) tell us how many of
 # these N_AXIS actually has. See core/CLAUDE.md ("N_AXIS (3-8) and the A_AXIS...W_AXIS
@@ -229,6 +242,9 @@ async def app_lifespan(server: FastMCP) -> AsyncIterator[AppContext]:
             "acceleration limits are enforced; move_axis/jog/set_setting will "
             "send whatever a caller asks for"
         )
+    notes = read_operator_notes(OPERATOR_NOTES_PATH)
+    if notes is not None and notes.problem:
+        logger.warning("MHS_OPERATOR_NOTES: %s", notes.problem)
     link = GrblLink(
         port,
         on_status=_notify_state_subscribers,
@@ -557,6 +573,10 @@ async def get_capabilities(device_id: str, ctx: Context) -> dict:
     generated from those same facts, never hand-written - see _describe_machine().
     """
     _check_device(device_id)
+    return await _read_capabilities(device_id, ctx)
+
+
+async def _read_capabilities(device_id: str, ctx: Context) -> dict:
     link = _link(ctx)
     settings = parse_settings_dump(await link.send_command("$$"))
     aux_ports = parse_aux_ports(await link.send_command("$PINS"))
@@ -565,6 +585,29 @@ async def get_capabilities(device_id: str, ctx: Context) -> dict:
     return _build_capabilities(
         device_id, settings, aux_ports, spindles, info_tags, _limits(ctx), connection=_connection_info(link)
     )
+
+
+@mcp.resource("device://{device_id}/reference", mime_type="text/markdown")
+async def get_reference(device_id: str, ctx: Context) -> str:
+    """Start here: one document on what this device can be read for, set to and told to do,
+    which limits apply and who enforces them, and the operator's notes on the setup.
+
+    Rendered by reference.py from the same facts as .../capabilities, plus the resources
+    and tools registered here. The notes come from the file MHS_OPERATOR_NOTES names, read
+    afresh each time. Like .../capabilities, it needs `$$`, which grblHAL refuses with
+    error:8 while the machine is moving: read it before starting a job.
+    """
+    _check_device(device_id)
+    caps = await _read_capabilities(device_id, ctx)
+    resources = [
+        (t.uriTemplate.replace("{device_id}", device_id), first_sentence(t.description))
+        for t in await mcp.list_resource_templates()
+    ]
+    actions = [
+        Action(signature(t.name, t.inputSchema), first_sentence(t.description), t.name in GATED_TOOLS)
+        for t in await mcp.list_tools()
+    ]
+    return render_reference(caps, resources, actions, read_operator_notes(OPERATOR_NOTES_PATH))
 
 
 def _setting_float(settings: dict[int, str], n: int) -> float | None:
@@ -699,6 +742,16 @@ def _describe_machine(caps: dict) -> str:
         if free:
             sentence += f"; {', '.join(free)} {'is' if len(free) == 1 else 'are'} unrestricted by mhs2core"
         sentences.append(sentence + ".")
+        faster = [
+            axis["name"]
+            for axis in restricted
+            if axis["max_rate"] is not None and axis["max_rate"] > axis["mhs_limits"]["max_velocity"]
+        ]
+        if faster:
+            sentences.append(
+                f"The controller's own max rate is higher for {', '.join(faster)}, so rapids and "
+                "raw G-code can exceed that speed."
+            )
 
     rates = [axis["max_rate"] for axis in axes if axis["max_rate"] is not None]
     if rates and len(rates) == len(axes):
@@ -821,7 +874,8 @@ async def get_job(device_id: str, job_id: str, ctx: Context) -> dict:
 @mcp.tool()
 async def acquire_control(ctx: Context) -> str:
     """Claim exclusive use of the motion/reboot-commanding tools for this session:
-    run_gcode_line, move_axis, home, enable_native_auto_report. While held, other
+    run_gcode_line, set_setting, run_gcode_program, move_axis, home, jog,
+    enable_native_auto_report. While held, other
     sessions' calls to those are rejected. Idempotent for the session that already
     holds it (returns the same token rather than erroring); raises if another
     session holds it. A claim with no gated call from its session for

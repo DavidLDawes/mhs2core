@@ -5,7 +5,7 @@
 
 Launches the server as a subprocess over stdio (the same transport a real MCP
 client uses), then exercises every resource and tool from the "suggested
-starting point" list: info, capabilities, settings, one setting description,
+starting point" list: info, capabilities, reference, settings, one setting description,
 state, run_gcode_line, move_axis, home's realtime sibling (feed_hold + cycle_start,
 not a full home to keep this quick), send_realtime_command, and returns to the
 origin at the end. Does not call emergency_stop or home - those are exercised
@@ -64,6 +64,15 @@ async def main() -> int:
             results["capabilities_safety"] = set(caps.get("safety", {})) == {
                 "homing_enabled", "hard_limits_enabled", "soft_limits_enabled", "mhs_limits_configured",
             }
+
+            contents = (await session.read_resource("device://pico1/reference")).contents[0]
+            print("reference ->", contents.mimeType, len(contents.text), "characters")
+            results["reference"] = (
+                contents.mimeType == "text/markdown"
+                and caps["description"] in contents.text
+                and "## Limits, and who enforces them" in contents.text
+                and all(f"`{t.name}(" in contents.text for t in tools.tools)
+            )
 
             state_result = await session.read_resource("device://pico1/state")
             if '"state": "Alarm"' in state_result.contents[0].text:

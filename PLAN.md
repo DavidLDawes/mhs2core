@@ -6,8 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-12-22 (item 26 fixed; items 27-30 planned, after checking what Anthropic
-and Arm have published about the real MHS - see `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
+Last updated 2026-12-22 (items 26 and 27 done; item 31, gaps in the configured limits, found
+and not yet fixed; 28-30 planned toward the real MHS - see `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
 |---|---|---|
@@ -37,10 +37,11 @@ and Arm have published about the real MHS - see `MHS-PUBLIC.md`). The bench Pico
 | 25 | Several boards: select by USB serial, exclusive open, device-id rule, driver check, identity; `list_boards.py`, `mcp_config.py` (Controller/PICO2-PLAN.md item 3) | **done**, unit-tested (181) + verified on the Pico 2: hardware suite 9/9, reboot scripts via `hwgrep://SER=`, refusals (wrong driver, busy board, ambiguous selector, bad id). Found and fixed on the way: a close-order race that crashed a server once in ~25 startups |
 | 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
 | 26 | Bug: a command whose caller stopped waiting (timeout, client cancel) left its reply for the next command; a reset mid-command held the link for 30 s | **done**, unit-tested + verified on the Pico 2 and the simulator (`late_reply_test.py`) |
-| 27 | Reference document plus operator notes, matching MHS's public "reference file" and "tags" | **planned** |
+| 27 | Reference document plus operator notes, matching MHS's public "reference file" and "tags" | **done** (`reference.py`), unit-tested + read through a real client on the Pico 2 and the simulator |
 | 28 | Shared operations layer, so every front end goes through the same safety checks | **planned**, needed by 29 |
 | 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, after 28 |
 | 30 | Conform to the real MHS spec | **blocked**: not published |
+| 31 | Bug: moves can get past `MHS_LIMITS_CONFIG` (work offsets, inches, a `$110` already above the ceiling) | **open, do next** - reproduced on the simulator |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -822,6 +823,45 @@ line, unchanged. **Not run on hardware:** the scripts that move axes, and a real
 for the operator) still fails its job, as before. It no longer corrupts what follows. Fixing it
 means deciding how long a job may wait on one line.
 
+### Reference document (item 27)
+
+`device://{id}/reference` is one Markdown document: the generated description, the operator's
+notes, every limit with who enforces it (mhs2core, grblHAL or **nobody**), what can be read and
+set, and every tool. `reference.py` only renders: facts come from `_build_capabilities()`, and
+the resource and tool lists from what the server has registered. The layout is ours and will
+change when the real format is published.
+
+`MHS_OPERATOR_NOTES` names a text file (at most 16 KB) for what no setting can say: tool fitted,
+clamp positions, what's on the bed. It's read afresh each time, dated by its last edit, labelled
+unverified, and quoted line by line so it can't pass for a generated section. If it can't be
+used, the document says so, because it may hold a warning. The `description` stays
+generated-only.
+
+Like `capabilities`, it needs `$$`, so it can't be read while the machine is moving
+(`error:8`). `mcp_config.py` doesn't set `MHS_OPERATOR_NOTES` yet: that needs a new field in
+the bench registry, whose format is defined in the Controller repo.
+
+### Gaps in the configured limits (item 31, open)
+
+Writing down who enforces what meant checking it. With X limited to 0-20 mm and 200 mm/min, on
+the simulator, through the real server:
+
+| Situation | Result |
+|---|---|
+| `$110` already 500 (nothing lowers it at startup) | a rapid ran at 500 mm/min |
+| `G92 X0` sent at 15 mm, then `move_axis` to 18 | machine at 33 mm |
+| `G20` (inches) active, then `move_axis` to 1.5 | machine at 38.1 mm |
+| `G20` active, then `jog` by 1.5 | machine at 38.1 mm |
+
+- The position check compares an absolute target with the limit as if it were a machine
+  position in mm. G-code targets are work coordinates in the current units.
+- The speed and acceleration ceilings only apply to *new* setting writes and to `feed_rate`.
+
+The reference and the generated `description` now say so. To decide when fixing: whether limits
+mean machine coordinates (they should: a clamp doesn't move with `G54`), whether `move_axis`
+should always mean mm, and whether startup should lower settings above their ceiling (a write to
+the board's flash) or refuse to start.
+
 ## What's next
 
 ### Toward the real MHS (items 26-30)
@@ -832,20 +872,12 @@ results of running Arm's Device Connect. In short: the spec isn't public, so com
 isn't possible yet. Device Connect is the one real component that is, and it can be
 targeted now.
 
-Order: 27, 28, 29 (26 is done). Items 27 and 28 are worth doing even if MHS never ships.
+Order: 31 (a safety bug, below), 28, 29. Items 26 and 27 are done. Item 28 is worth doing even
+if MHS never ships.
 
 **26. Late replies: done** - see its section above.
 
-**27. Reference document and operator notes.** MHS drivers generate a reference file from the
-device's facts plus natural-language tags its owner writes. Do the same:
-- a `device://{id}/reference` resource: what can be read, what can be set, what actions
-  exist, which limits are enforced **and by whom** (this server, grblHAL, or nobody);
-- operator notes from a file named by an environment variable: tool fitted, clamp
-  positions, what is on the bed. Label them as operator-supplied and unverified, separate
-  from the generated `description`, which stays generated-only.
-
-The layout is ours and will change when the real format is published. Keep it a thin
-rendering of `_build_capabilities()`, so that change stays cheap.
+**27. Reference document: done** - see its section above.
 
 **28. Shared operations layer.** The limit checks, clamping, confirmation and ownership calls
 live inside `server.py`'s MCP tool bodies. A second front end would have to copy them, and
@@ -884,7 +916,7 @@ Strands Robots (its MHS build is only for preview participants); running MHS on 
 microcontroller (no public implementation, and `MHS-PROPOSAL.md` §3's reasons for a PC-side
 server still hold).
 
-**For the user, optional:** apply to the preview again. The August call was aimed at labs and
+**For the user:** re-applied to the preview on 2026-12-22. If a follow-up helps: the August call was aimed at labs and
 manufacturers, but the announcement says the next phase should cover "more of the devices
 developers build on" and names Raspberry Pi as an early adopter. A driver already verified
 on RP2040 and RP2350 hardware is a more specific case than a general request.

@@ -46,8 +46,7 @@ one thing beyond it - per-axis position/velocity/acceleration limits, below:
 - **Resources**: `info`, `capabilities` (axes with controller ceilings and any
   `MHS_LIMITS_CONFIG` limits, homing/hard/soft-limit status, whether it can reboot, aux
   ports, spindles, coolant, and a plain-language `description` of this machine generated
-  from those facts),
-  `settings`, a setting's description, `alarms`, `errors`, `state` (subscribable, see
+  from those facts), `reference` (start here: one readable document, see below), `settings`, a setting's description, `alarms`, `errors`, `state` (subscribable, see
   below), `jobs/{job_id}`.
 - **Tools**: `run_gcode_line`, `set_setting`, `run_gcode_program` (+ `cancel_job`),
   `move_axis`, `home`, `jog`, `send_realtime_command`, `emergency_stop`,
@@ -81,6 +80,18 @@ move within the ceiling too (G0 has no `F` word of its own - its rate comes from
 setting as a plain line instead of calling `set_setting`. An axis absent from the config
 is unrestricted; unset entirely, nothing is restricted - see `mhs2core/server.py`'s module
 docstring.
+
+**Known gaps in those limits** (`PLAN.md` item 31, not fixed yet): a `$110`/`$120` setting that
+was already above its ceiling stays there, so rapids can exceed it; and position checks assume
+millimetres and no work offset, so with `G20`, `G54`-`G59` or `G92` active a move can end
+outside the range.
+
+`device://{id}/reference` puts all of this in one Markdown document for an agent or a person:
+the machine's description, each limit and who enforces it (mhs2core, grblHAL or nobody), what
+can be read and set, and every tool. It also carries your own notes, if `MHS_OPERATOR_NOTES`
+names a text file: tool fitted, clamp positions, what's on the bed. The notes are labelled as
+unverified and don't enforce anything. Edits show up on the next read, without a restart. Any
+connected client can read them, so keep private details out.
 
 `device://{id}/state` supports `resources/subscribe` — see `mhs2core/server.py`'s module
 docstring for how pushes are sourced (grblHAL's own `$481` auto-report if already turned on,
