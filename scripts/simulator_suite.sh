@@ -15,7 +15,9 @@
 #     the next script talking to a stale simulator.
 # `-n` is required: without it every response line gets a '#' prefix and GrblLink
 # never sees its `ok`. `-t 0` runs as fast as possible - except the scripts that need
-# motion to take real time, which run at `-t 1`: program_test (its cancel_job check
+# motion to take real time, which run at `-t 1`: limits_test (samples a rapid's speed
+# while it runs; and at `-t 0` this simulator sometimes goes Idle a few steps short of the
+# target, see PLAN.md item 31), program_test (its cancel_job check
 # needs a dwell-padded job still running when the cancel arrives),
 # startup_while_moving_test (needs the controller still in Run when the server starts)
 # and late_reply_test (its dwells have to outlast a cancel, a reset and a timeout).
@@ -101,7 +103,7 @@ fi
 for name in "${SCRIPTS[@]}"; do
     PORT=$((PORT + 1))
     TIME_FACTOR=0
-    case "$name" in program_test|startup_while_moving_test|late_reply_test) TIME_FACTOR=1 ;; esac
+    case "$name" in limits_test|program_test|startup_while_moving_test|late_reply_test) TIME_FACTOR=1 ;; esac
     WORK="$(mktemp -d)"
     cp "$SEED/EEPROM.DAT" "$WORK/EEPROM.DAT"
     ready=0

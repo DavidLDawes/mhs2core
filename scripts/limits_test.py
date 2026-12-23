@@ -67,7 +67,7 @@ async def wait_idle(session: ClientSession, timeout: float, x: float | None = No
                 return
         last = key
         await asyncio.sleep(0.05)
-    raise TimeoutError(f"still not idle after {timeout}s")
+    raise TimeoutError(f"not Idle{'' if x is None else f' at X{x:g}'} after {timeout:g}s; last seen {last}")
 
 
 def server_params(port: str, config_path: str | None = None) -> StdioServerParameters:

@@ -889,6 +889,12 @@ the simulator, and `limits_test.py` plus the nine other `*_test.py` scripts pass
 200 mm/min, and 10 of 10 refused starts exited cleanly. The rotation check is unit-tested only,
 because neither build supports rotation.
 
+**A simulator quirk found on the way:** at unlimited speed (`-t 0`) `limits_test` failed often. The
+rapid could finish before its speed was sampled, and in 10 of 80 runs under load the simulator
+went Idle 0.01-0.06 mm (a few steps) short of the target. Neither happened in 16 runs at real
+speed (`-t 1`), which the suite now uses for this test, nor on the Pico. The lost steps are the
+simulator's, not chased further here.
+
 **Still not covered:** positions in raw G-code, and programs or macros stored on the controller.
 
 ## What's next
