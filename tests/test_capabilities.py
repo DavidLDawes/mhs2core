@@ -1,11 +1,11 @@
-"""Unit tests for server.py's _build_capabilities()/_describe_machine() - the pure part
+"""Unit tests for capabilities.py's build_capabilities()/_describe_machine() - the pure part
 of device://{id}/capabilities, driven with real captured controller output (the bench
 Pico's $$ and $I) rather than a link. Importing mhs2core.server doesn't open a port.
 """
 
 from mhs2core.limits import LimitsConfig
 from mhs2core.parsing import parse_bracket_lines
-from mhs2core.server import _build_capabilities, _setting_bit0
+from mhs2core.capabilities import build_capabilities, setting_bit0
 
 # The bench Pico's relevant $$ values (captured 2026-09-22): homing, hard and soft
 # limits all off; 3 axes; max rate 500 mm/min, accel 10 mm/sec^2, travel 200 mm.
@@ -36,7 +36,7 @@ X_LIMITED = LimitsConfig.from_dict(
 
 
 def build(settings=PICO_SETTINGS, info=PICO_INFO, limits=NO_LIMITS) -> dict:
-    return _build_capabilities("pico1", settings, NO_PORTS, [], info, limits)
+    return build_capabilities("pico1", settings, NO_PORTS, [], info, limits)
 
 
 def test_axes_carry_controller_ceilings():
@@ -67,9 +67,9 @@ def test_safety_flags_from_pico_settings_are_all_off():
 
 def test_setting_bit0_reads_only_the_enable_bit():
     # $22 = 3 is homing enabled + single-axis commands; $22 = 2 is NOT enabled.
-    assert _setting_bit0({22: "3"}, 22) is True
-    assert _setting_bit0({22: "2"}, 22) is False
-    assert _setting_bit0({}, 22) is None
+    assert setting_bit0({22: "3"}, 22) is True
+    assert setting_bit0({22: "2"}, 22) is False
+    assert setting_bit0({}, 22) is None
 
 
 def test_reboot_supported_distinguishes_pico_from_simulator():

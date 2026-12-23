@@ -23,7 +23,7 @@ don't treat the community "OpenMHS" repos as the standard.
 
 ## Architecture
 
-Eight files, one responsibility each:
+Ten files, one responsibility each:
 
 - **`mhs2core/grbl_link.py`** - the transport. `GrblLink` is a long-lived asyncio
   connection to one controller, multiplexing three kinds of traffic on one serial port:
@@ -47,7 +47,7 @@ Eight files, one responsibility each:
 - **`mhs2core/limits.py`** - `LimitsConfig`, per-axis soft position limits and
   velocity/acceleration ceilings, loaded from the JSON file `MHS_LIMITS_CONFIG` points
   at. No I/O in the module itself (`from_dict()` takes an already-parsed dict, same
-  convention as `parsing.py`) - reading the file is `server.py`'s job. Unit-tested
+  convention as `parsing.py`) - reading the file is `operations.py`'s job. Unit-tested
   (`tests/test_limits.py`).
 - **`mhs2core/ports.py`** - which port is which board: `resolve_port()` turns
   `MHS_SERIAL_PORT` into the port to open, resolving `hwgrep://<regex>` itself and refusing
@@ -59,17 +59,29 @@ Eight files, one responsibility each:
   via `MHS_BOARDS` or next to this checkout) for `scripts/list_boards.py` and
   `scripts/mcp_config.py`. The server never reads it; it's configured by environment
   variables, one process per board. Unit-tested (`tests/test_registry.py`).
-- **`mhs2core/reference.py`** - renders `device://{id}/reference` from `_build_capabilities()`'s
+- **`mhs2core/reference.py`** - renders `device://{id}/reference` from `build_capabilities()`'s
   result and the registered resources and tools, plus the operator's notes
   (`MHS_OPERATOR_NOTES`). Pure except for reading that file. Unit-tested
   (`tests/test_reference.py`).
-- **`mhs2core/server.py`** - the MCP wiring: `FastMCP` resources and tools built on top of
-  a `GrblLink`, a `ControlRegistry`, and a `LimitsConfig`, plus the `resources/subscribe`
-  machinery for `.../state`.
+- **`mhs2core/capabilities.py`** - builds the capability manifest and its generated
+  description from already-read controller output, and holds grblHAL's per-axis setting
+  numbers. Pure. Unit-tested (`tests/test_capabilities.py`).
+- **`mhs2core/operations.py`** - everything this project will do to its controller, with the
+  safeguards built in: `Machine` owns the `GrblLink`, the `ControlRegistry`, the limits, jobs
+  and the startup/reconnect checks; `Config.from_env()` reads the environment. No MCP.
+  Unit-tested (`tests/test_operations.py`).
+- **`mhs2core/server.py`** - the MCP front end: turns resources and tools into `Machine`
+  calls, and keeps what is MCP's own (URIs, `resources/subscribe` sessions, progress
+  notifications, the docstrings agents read). Unit-tested (`tests/test_server.py`).
 
 ## Conventions
 
-- Async throughout `grbl_link.py` and `server.py`; `parsing.py` stays synchronous and pure.
+- Async throughout `grbl_link.py`, `operations.py` and `server.py`; `parsing.py` stays
+  synchronous and pure.
+- **Every safeguard lives in `operations.py`, never in a front end.** A front end only calls
+  `Machine` and never touches its link; if it needs something new, add an operation. Nothing
+  in `operations.py` may import MCP. `tests/test_server.py` and `tests/test_operations.py`
+  check all three. Mark an operation that commands motion or changes the controller `@gated`.
 - Pinned to `mcp<2` (the 1.x line's `FastMCP` decorator API) - `mcp` 2.x renamed `FastMCP`
   to `MCPServer` and changed other APIs. Re-evaluate this pin deliberately, not
   incidentally, if a dependency update ever wants to pull in 2.x.
@@ -131,7 +143,7 @@ Eight files, one responsibility each:
   silently omitting it. Match that pattern rather than quietly overclaiming a resource or
   tool does more than it does.
 - **`capabilities`'s `description` is generated, never hand-written.**
-  `_describe_machine()` builds it only from facts `get_capabilities()` also reports
+  `_describe_machine()` builds it only from facts `build_capabilities()` also reports
   (settings, `$I`, `MHS_LIMITS_CONFIG`), and says what is *off* as plainly as what is on
   (no homing means coordinates aren't physically referenced). If you add a fact to it,
   add the structured field too, and derive a setting's meaning from core/, not memory:
@@ -141,13 +153,13 @@ Eight files, one responsibility each:
   `limits_problem()` refuses startup (and closes the link after a reconnect) when one is
   above its ceiling, and `_clamp_setting_line()` reads `$` lines the way core does. Check a
   new spelling or `$` command on the simulator before assuming it's covered.
-- **Raising in `app_lifespan` is enough to refuse startup.** `_lifespan()` logs the reason and
+- **Raising in `Machine.start()` is enough to refuse startup.** `server._lifespan()` logs the reason and
   ends the process; without it the SDK's stdin thread kept a failed server running silently.
 - **`.../reference` says who enforces each limit, so keep it true.** If you change what
   mhs2core checks, update `_limit_rows()`/`_limit_gaps()` in the same change, and confirm the
   claim by trying to break it (that's how item 31 was found). Operator notes stay quoted,
-  labelled unverified and out of `description`. A new gated tool goes in `GATED_TOOLS`; a test
-  compares that with the code.
+  labelled unverified and out of `description`. Which tools need
+  control comes from `@gated`, so there is no list to update.
 - **`run_gcode_program` enforces confirmation itself, via a plain argument, not MCP
   elicitation.** Over `MHS_CONFIRM_LINE_THRESHOLD` lines (default 20), a call without
   `confirm=True` returns a preview and runs nothing; a client needs to call again with

@@ -6,7 +6,7 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-12-22 (items 26, 27 and 31 done; 28-30 planned toward the real MHS - see
+Last updated 2026-12-23 (items 26-28 and 31 done; 29-30 planned toward the real MHS - see
 `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
@@ -38,8 +38,8 @@ Last updated 2026-12-22 (items 26, 27 and 31 done; 28-30 planned toward the real
 | 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
 | 26 | Bug: a command whose caller stopped waiting (timeout, client cancel) left its reply for the next command; a reset mid-command held the link for 30 s | **done**, unit-tested + verified on the Pico 2 and the simulator (`late_reply_test.py`) |
 | 27 | Reference document plus operator notes, matching MHS's public "reference file" and "tags" | **done** (`reference.py`), unit-tested + read through a real client on the Pico 2 and the simulator |
-| 28 | Shared operations layer, so every front end goes through the same safety checks | **planned**, needed by 29 |
-| 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, after 28 |
+| 28 | Shared operations layer, so every front end goes through the same safety checks | **done** (`operations.py`), unit-tested + all scripts on the simulator and the Pico 2 |
+| 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, next |
 | 30 | Conform to the real MHS spec | **blocked**: not published |
 | 31 | Bug: moves can get past `MHS_LIMITS_CONFIG` (work offsets, inches, a `$110` already above the ceiling) | **done**, unit-tested + `limits_test.py` on the simulator and the Pico 2 |
 
@@ -897,6 +897,34 @@ simulator's, not chased further here.
 
 **Still not covered:** positions in raw G-code, and programs or macros stored on the controller.
 
+### Shared operations layer (item 28)
+
+The limit checks, clamping, confirmation and ownership calls lived in `server.py`'s MCP tool
+bodies. A second front end would have had to copy them, and item 18 showed what one missed
+path costs. They are now in `operations.py`:
+- **`Machine`** is one controller with its safeguards. It keeps the link private, so a front
+  end can't send anything around them.
+- **`@gated`** does the control check and fills the list `.../reference` prints. That list
+  used to be written by hand next to the calls.
+- **`caller`** is whatever identifies a client to that front end; for MCP, the session.
+- **`on_state`, `on_progress`** are plain callbacks. Subscriptions and progress
+  notifications stay in `server.py`.
+
+`capabilities.py` holds the machine description, which is pure. `server.py` went from about
+1390 lines to 580. It is layer 2 of "Device abstraction" below for a different reason, a second
+way in to the same device, so it stays grblHAL-shaped.
+
+**For MCP clients nothing changed.** The names, schemas and descriptions of all tools and
+resources were compared before and after: the only difference is where three docstrings point.
+The safety helpers moved unedited (compared as syntax trees). Behaviour that did change:
+- after `enable_native_auto_report(0)`, status is polled only if someone is subscribed (it
+  used to start regardless);
+- a startup that fails for any reason closes the port, not just a refused one;
+- running jobs are held by a strong reference; asyncio itself keeps only a weak one.
+
+**Verified:** unit tests on Python 3.10 too, the simulator suite, and all ten `*_test.py`
+scripts on the Pico 2 (no motors attached).
+
 ## What's next
 
 ### Toward the real MHS (items 26-30)
@@ -907,19 +935,13 @@ results of running Arm's Device Connect. In short: the spec isn't public, so com
 isn't possible yet. Device Connect is the one real component that is, and it can be
 targeted now.
 
-Order: 28, 29. Items 26, 27 and 31 are done. Item 28 is worth doing even
-if MHS never ships.
+Next: 29. Items 26, 27, 28 and 31 are done.
 
 **26. Late replies: done** - see its section above.
 
 **27. Reference document: done** - see its section above.
 
-**28. Shared operations layer.** The limit checks, clamping, confirmation and ownership calls
-live inside `server.py`'s MCP tool bodies. A second front end would have to copy them, and
-item 18 already showed what one missed path costs. Move them into a module with no MCP
-imports that both front ends call. This is layer 2 of "Device abstraction" below, for a
-reason that section didn't foresee: not a second device kind, but a second way in to the
-same device. Keep it grblHAL-shaped; the decision not to generalize still stands.
+**28. Shared operations layer: done** - see its section above.
 
 **29. Device Connect front end (experimental).** A separate entry point that runs the shared
 layer as a Device Connect driver, in an optional extra (it needs Python 3.11 or newer; the
@@ -995,9 +1017,10 @@ any of these happens:
 - **board differences leaking into code** - `if simulator:`/`if pico:` branches in
   `server.py` or `scripts/`.
 
-**Update 2026-12-22:** item 28 needs part of this for a different reason, a second front end
-to the same device. It extracts layer 2 below, still grblHAL-shaped, and doesn't add a
-general interface.
+**Update 2026-12-23:** item 28 extracted part of this for a different reason, a second front end
+to the same device: `operations.py` is layer 2 below, still grblHAL-shaped, with no general
+interface. What follows was written before that, when `server.py` held all of it; read
+`server.py` as `operations.py`, and `app_lifespan` as `Machine.start()`.
 
 What the seam looks like today, so that decision starts from facts rather than a re-read of
 `server.py`. **Everything `server.py` uses from `grbl_link.py`:**

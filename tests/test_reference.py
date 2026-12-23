@@ -1,11 +1,9 @@
 """Unit tests for reference.py and the operator notes: device://{id}/reference rendered
 from real captured controller output (test_capabilities.py's), without a link."""
 
-import inspect
 
 import pytest
 
-from mhs2core import server
 from mhs2core.reference import (
     NOTES_MAX_BYTES,
     Action,
@@ -118,13 +116,6 @@ def test_first_sentence():
 def test_signature_shows_required_and_defaults():
     schema = {"properties": {"axis": {}, "mode": {"default": "absolute"}, "feed": {"default": None}}, "required": ["axis"]}
     assert signature("move", schema) == 'move(axis, mode="absolute", feed=None)'
-
-
-@pytest.mark.asyncio
-async def test_gated_tools_matches_the_tools_that_require_control():
-    names = [t.name for t in await server.mcp.list_tools()]
-    gated = {n for n in names if "_control.require(" in inspect.getsource(getattr(server, n))}
-    assert server.GATED_TOOLS == gated
 
 
 def test_description_says_when_rapids_can_exceed_the_ceiling():
