@@ -479,7 +479,7 @@ def _maybe_stop_polling() -> None:
         _poll_task = None
 
 
-async def _run_job(job: Job, link: GrblLink, limits: LimitsConfig, session, progress_token, request_id) -> None:
+async def _run_job(job: Job, link: GrblLink, session, progress_token, request_id) -> None:
     """Stream a job's lines one at a time, in the background - run_gcode_program()
     starts this as a task and returns immediately rather than awaiting it (a real
     program can run for hours; an MCP tool call isn't meant to sit open that long).
@@ -492,16 +492,16 @@ async def _run_job(job: Job, link: GrblLink, limits: LimitsConfig, session, prog
     (disconnected, or never asked for progress - progress_token is None then), that
     only stops notifications; the job itself keeps streaming.
 
-    Each line goes through _clamp_setting_line() first - same MHS_LIMITS_CONFIG
-    ceiling run_gcode_line()/set_setting() enforce, so a $110-$117/$120-$127 write
-    inside a program can't bypass it either.
+    The lines were already checked against MHS_LIMITS_CONFIG by run_gcode_program().
+    Whatever goes wrong here ends the job as "failed": nobody awaits this task, so an
+    exception that got out would leave the job "running" forever.
     """
     for line in job.lines:
         if job.state == "cancelled":
             return
         try:
-            await link.send_command(_clamp_setting_line(line, limits))
-        except (GrblCommandError, GrblLinkError) as e:
+            await link.send_command(line)
+        except Exception as e:
             job.state = "failed"
             job.error = str(e)
             return
@@ -1122,7 +1122,8 @@ async def run_gcode_program(
     would need parsing arbitrary G-code), but velocity/acceleration stay bounded -
     each line is passed through the same $110-$117/$120-$127 clamp run_gcode_line()
     and set_setting() use, so a $-setting write buried in a program can't bypass the
-    configured ceiling either.
+    configured ceiling either. That happens before the first line is sent: a program
+    containing a line refused while limits are configured ($RST, $13=1) doesn't start.
     """
     _control.require(ctx.request_context.session)
     if (program is None) == (file is None):
@@ -1132,6 +1133,8 @@ async def run_gcode_program(
     lines = [line for line in program.splitlines() if line.strip()]
     if not lines:
         raise ValueError("program has no non-blank lines")
+    # All of it before any of it is sent: a refused line must not stop a program halfway.
+    lines = [_clamp_setting_line(line, _limits(ctx)) for line in lines]
     if len(lines) > CONFIRM_LINE_THRESHOLD and not confirm:
         return {
             "status": "confirmation_required",
@@ -1150,7 +1153,7 @@ async def run_gcode_program(
     request_context = ctx.request_context
     progress_token = request_context.meta.progressToken if request_context.meta else None
     asyncio.create_task(
-        _run_job(job, _link(ctx), _limits(ctx), request_context.session, progress_token, ctx.request_id)
+        _run_job(job, _link(ctx), request_context.session, progress_token, ctx.request_id)
     )
     return {"job_id": job.id, "file": file, "lines": len(lines), "status": "started"}
 

@@ -176,7 +176,7 @@ Eight files, one responsibility each:
   that same number with `G53`. **Send what you checked**: checking a number the controller
   will still offset, scale or convert is how item 31 got past the limit. A `$110`-`$117`/`$120`-`$127` write is
   clamped by `_clamp_setting_line()`, one helper **shared by `set_setting`, `run_gcode_line`,
-  and `run_gcode_program`'s per-line streaming - deliberately all three, not just
+  and `run_gcode_program` (every line, before the first is sent) - deliberately all three, not just
   `set_setting`.** A hardware run of `scripts/limits_test.py` caught a real bug from an
   earlier version that clamped `set_setting` only: `run_gcode_line("$110=<value>")` wrote
   the raw value straight through, unclamped, bypassing the exact ceiling `set_setting`

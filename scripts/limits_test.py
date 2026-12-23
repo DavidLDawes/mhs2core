@@ -239,6 +239,7 @@ async def check_limits(session: ClientSession, results: dict[str, bool]) -> None
     results["reset_to_defaults_refused"] = not await gcode("$RST=$")
     results["report_inches_refused"] = not await gcode("$13=1")
     results["second_line_refused"] = not await gcode("G4 P0\n$110=8888")
+    results["program_with_reset_refused"] = not await call("run_gcode_program", program="G4 P0\n$RST=$")
     settings = await get_settings(session)
     results["settings_unchanged"] = (float(settings["110"]), float(settings["120"])) == (200, 5)
 

@@ -877,6 +877,9 @@ way core reads them, and `$RST` (except `$RST=#`) and `$13=1` are refused while 
 - A line break inside one command sent two lines, the second unchecked and its reply owed to
   nobody. `_exchange()` refuses it.
 
+- Refusing `$RST` made a program containing it stop partway and stay "running" forever.
+  Programs are now checked whole before the first line is sent, and any error ends the job.
+
 **Worth knowing about grblHAL:** after any line fails, every later G-code line gets that same
 error back until a `$` command succeeds (`gc_state.last_error`, protocol.c).
 

@@ -211,3 +211,66 @@ async def test_an_unreadable_offset_is_an_error_not_a_guess():
         await _motion_words(link, make_config(), "X", 5, False)
     with pytest.raises(ValueError, match="which axis"):
         await words(5, tlo="2.000")
+
+
+# ------------------------------------------------------------ programs
+
+
+class ProgramLink:
+    def __init__(self, fail=None):
+        self.sent, self.fail = [], fail
+
+    async def send_command(self, line, **kwargs):
+        if self.fail:
+            raise self.fail
+        self.sent.append(line)
+        return []
+
+
+def program_context(link):
+    from types import SimpleNamespace
+
+    lifespan = SimpleNamespace(link=link, limits=make_config())
+    request = SimpleNamespace(lifespan_context=lifespan, session=object(), meta=None)
+    return SimpleNamespace(request_context=request, request_id=1)
+
+
+async def finished(job_id):
+    import asyncio
+
+    from mhs2core import server
+
+    for _ in range(100):
+        if server._jobs[job_id].state != "running":
+            break
+        await asyncio.sleep(0)
+    return server._jobs[job_id]
+
+
+@pytest.mark.asyncio
+async def test_a_program_with_a_refused_line_does_not_start():
+    from mhs2core import server
+
+    link, before = ProgramLink(), len(server._jobs)
+    with pytest.raises(LimitExceeded):
+        await server.run_gcode_program(program_context(link), program="G4 P0\n$RST=$\nG4 P0")
+    assert link.sent == [] and len(server._jobs) == before
+
+
+@pytest.mark.asyncio
+async def test_a_program_cannot_raise_a_ceiling():
+    from mhs2core import server
+
+    link = ProgramLink()
+    started = await server.run_gcode_program(program_context(link), program="$110=9999\nG4 P0")
+    assert (await finished(started["job_id"])).state == "completed"
+    assert link.sent == ["$110=200.0", "G4 P0"]
+
+
+@pytest.mark.asyncio
+async def test_an_unexpected_error_fails_the_job_instead_of_leaving_it_running():
+    from mhs2core import server
+
+    started = await server.run_gcode_program(program_context(ProgramLink(ValueError("odd"))), program="G4 P0")
+    job = await finished(started["job_id"])
+    assert (job.state, job.error, job.lines_sent) == ("failed", "odd", 0)
