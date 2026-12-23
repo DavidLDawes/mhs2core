@@ -219,9 +219,9 @@ def render_reference(
         "",
         "## What can be set",
         "",
-        "- grblHAL settings, with `set_setting`. Current values are in `settings`, and each one's "
-        "meaning in `settings/{n}/description`. Apart from the speed and acceleration ceilings "
-        "above, mhs2core doesn't check them.",
+        "- grblHAL settings, with `set_setting`. Their current values, and what each one means, "
+        "can be read as listed above. Apart from the speed and acceleration ceilings, mhs2core "
+        "doesn't check them.",
     ]
     outputs = _outputs(caps)
     if outputs:

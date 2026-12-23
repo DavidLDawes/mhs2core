@@ -68,7 +68,8 @@ grblHAL, no simulator, no board**:
 The stop result comes from the device runtime: `DeviceRuntime._cmd_subscription()` awaits
 each command before taking the next. mhs2core over MCP doesn't have this problem, because
 the MCP SDK runs each request as its own task. **So a direct port of our tools would make
-stopping the machine worse than it is now.**
+stopping the machine worse than it is now.** `device_connect.py` works around it: on the Pico 2 its
+stop is as fast as over MCP (`PLAN.md` item 29, with more findings about 0.2.5).
 
 From reading the code, also relevant to moving machinery:
 - With no broker configured, devices use LAN multicast discovery. In insecure mode anyone on
@@ -83,13 +84,13 @@ From reading the code, also relevant to moving machinery:
 | Public MHS concept | mhs2core today | Gap |
 |---|---|---|
 | Controlled through MCP | Yes | None known |
-| CLI and code files | `run_gcode_program` covers chained motion | No scripting path with our safeguards while the server holds the port (item 29) |
+| CLI and code files | `run_gcode_program` covers chained motion | Through Device Connect (item 29), run instead of the MCP server |
 | Reference file | `reference`: one generated document, with who enforces each limit | Our own layout; theirs isn't published |
 | Natural-language tags | Operator notes in `reference` (`MHS_OPERATOR_NOTES`) | One free-text file, not per-feature tags; no agent interview |
 | Declared, device-enforced limits | `MHS_LIMITS_CONFIG`, plus grblHAL's own | Position isn't checked inside raw G-code (documented) |
 | Emergency stop | Own tool, never gated | None known |
 | `read`/`write` primitives | Resources and tools | Unknown until the spec is out; don't guess |
-| Network discovery | None (stdio, one client) | Item 29 |
+| Network discovery | Through Device Connect (item 29) | On this computer only, no login |
 | Owner-controlled permissions | `ControlRegistry`, per session | Different idea: ours arbitrates, theirs authorizes |
 
 ## Claims that didn't check out

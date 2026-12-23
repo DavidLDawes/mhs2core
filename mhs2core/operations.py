@@ -440,10 +440,12 @@ class Machine:
         file: str | None = None,
         confirm: bool = False,
         on_progress: Callable[[int, int], Awaitable[None]] | None = None,
+        on_end: Callable[[dict], Awaitable[None]] | None = None,
     ) -> dict:
         """Start streaming a program and return at once, or return a preview if it's long
         and not confirmed. `on_progress(sent, total)` is called after each line; if it
-        raises it isn't called again, and the program carries on."""
+        raises it isn't called again, and the program carries on. `on_end(job)` is called
+        once, with what job() would say."""
         config = self.config
         if (program is None) == (file is None):
             raise ValueError("give exactly one of `program` (text) or `file` (a name in MHS_PROGRAM_DIR)")
@@ -469,10 +471,15 @@ class Machine:
             }
         job = Job(id=secrets.token_hex(8), lines=lines)
         self._jobs[job.id] = job
-        self._spawn(self._run_job(job, on_progress, self._link.interruptions))
+        self._spawn(self._run_job(job, on_progress, on_end, self._link.interruptions))
         return {"job_id": job.id, "file": file, "lines": len(lines), "status": "started"}
 
-    async def _run_job(
+    async def _run_job(self, job: Job, on_progress, on_end, since: int) -> None:
+        await self._stream_job(job, on_progress, since)
+        if on_end is not None:
+            await on_end(self.job(job.id))
+
+    async def _stream_job(
         self, job: Job, on_progress: Callable[[int, int], Awaitable[None]] | None, since: int
     ) -> None:
         """Stream a job's lines, already checked against the limits, one at a time.

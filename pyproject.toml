@@ -14,9 +14,15 @@ dev = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
 ]
+# The experimental Device Connect front end. An exact version: it's a 0.x beta, and
+# device_connect.py overrides two of its private methods.
+device-connect = [
+    "device-connect-edge==0.2.5; python_version >= '3.11'",
+]
 
 [project.scripts]
 mhs2core = "mhs2core.server:main"
+mhs2core-device-connect = "mhs2core.device_connect:main"
 
 [tool.setuptools.packages.find]
 include = ["mhs2core*"]
