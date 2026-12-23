@@ -69,7 +69,8 @@ The stop result comes from the device runtime: `DeviceRuntime._cmd_subscription(
 each command before taking the next. mhs2core over MCP doesn't have this problem, because
 the MCP SDK runs each request as its own task. **So a direct port of our tools would make
 stopping the machine worse than it is now.** `device_connect.py` works around it: on the Pico 2 its
-stop is as fast as over MCP (`PLAN.md` item 29, with more findings about 0.2.5).
+stop is as fast as over MCP, though on a busy PC it can be slower behind a burst of other calls
+(`PLAN.md` item 29, with more findings about 0.2.5).
 
 From reading the code, also relevant to moving machinery:
 - With no broker configured, devices use LAN multicast discovery. In insecure mode anyone on

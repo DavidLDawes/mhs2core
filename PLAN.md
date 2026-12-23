@@ -948,7 +948,8 @@ the simulator. The program case is unit-tested, and was reproduced and re-checke
 Connect. All the rules still come from `operations.py`. It is experimental: only one version (0.2.5) and
 only this computer were tried.
 
-**The stop was the open question, and it matches MCP.** Through Arm's MCP bridge on the Pico 2, five each:
+**The stop was the open question. It matches MCP, except behind a burst of calls on a busy PC.** Through
+Arm's MCP bridge on the Pico 2, five each:
 
 | Stop while | Device Connect, median (worst) | mhs2core over MCP |
 |---|---|---|
@@ -960,6 +961,15 @@ only this computer were tried.
 Making long calls into jobs wasn't enough. Their runtime also works through short calls one by one, and the
 simulator, which answers more slowly than the Pico, took 0.6-0.8 s to get to a stop behind 20 of them. So
 each call now runs as its own task, and a second call that needs the controller is refused, not queued.
+
+On a busy PC (load average 13-32 on 16 threads), a stop behind the 20 calls was slower over Device Connect
+than over MCP in 7 of 8 pairs of runs on the simulator: medians of 57-191 ms against 62-127 ms, and at worst
+about 0.35 s on both. The other three cases kept medians under 25 ms on both, with one stop during a program
+taking 0.58 s over Device Connect.
+
+That load also made `device_connect_test.py` fail with nothing wrong. It now allows more time when plain calls
+are slow too, and compares medians, because the slowest call alone couldn't tell a busy PC from a stop
+that waits its turn. Its docstring has the numbers.
 
 **Found in Device Connect 0.2.5, each handled or avoided here:**
 - Broadcasts can carry a time to run at, so a move could start after a later stop. Not accepted. With
