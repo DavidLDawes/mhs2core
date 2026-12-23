@@ -15,6 +15,11 @@ reusing the asyncio-based official MCP Python SDK plus `pyserial` for the USB li
 specifically to reuse the hardware-validated serial protocol already implemented in
 `test/serial_bridge.py`, rather than reimplementing and re-verifying it in a new language.
 
+> **Correction, 2026-12-22:** Anthropic does have a Model Hardware Standard, announced
+> 2026-08-27 with HHMI Janelia and now co-developed with Arm. Its spec isn't public, so the
+> practical conclusion below still holds for now, but the name in this document is this
+> project's own and implies no compatibility. See `MHS-PUBLIC.md`.
+
 There's no specific existing "Anthropic MHS" spec to conform to — this treats the
 description above as the spec, drawing on MCP as documented (Resources, Tools, Prompts,
 subscriptions, progress notifications, elicitation) and on the concrete protocol proven out
@@ -315,8 +320,8 @@ ever shows up.
    ever wanted.
 6. **Adopting an existing manifest standard (MTConnect, ROS)** - not pursued; `capabilities`
    stayed grblHAL-shaped rather than adopting an external schema, same as uncertainty 2. Still
-   open, same condition: only worth revisiting against hardware that isn't grblHAL-shaped,
-   and best folded into the device-abstraction decision above when that happens.
+   open, but the candidate has changed: Anthropic and Arm's MHS defines its own reference
+   file. Wait for that format before adopting any other (`PLAN.md` items 27 and 30).
 
 **What's left, concretely** (see `PLAN.md` for the full, current list): everything in this
 proposal's original scope - the starting point, subscribe, ownership, the remaining

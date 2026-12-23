@@ -1,7 +1,9 @@
 # mhs2core
 
 An MCP server for grblHAL-based hardware — MHS ("MCP-like Hardware Server"), talking to a
-grblHAL controller over USB serial. See `MHS-PROPOSAL.md` for the design this implements
+grblHAL controller over USB serial. This is an independent project, not an implementation of
+Anthropic and Arm's Model Hardware Standard, whose spec isn't public yet; `MHS-PUBLIC.md`
+tracks that and how this project compares. See `MHS-PROPOSAL.md` for the design this implements
 (and its own §6 for how the finished build maps back onto that design) and `PLAN.md` for
 what's built, what was learned building it, and what's next.
 

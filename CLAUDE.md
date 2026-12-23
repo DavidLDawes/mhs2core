@@ -16,6 +16,11 @@ by path when explaining *why* the protocol behaves a certain way.
 update it (status table + the relevant section) when you finish something or learn
 something non-obvious, the same way `core/PLAN.md` is maintained in the sibling repo.
 
+"MHS" here is this project's own name. Anthropic and Arm's **Model Hardware Standard** is a
+separate thing whose spec isn't public. `MHS-PUBLIC.md` holds the sourced facts; recheck its
+"Rechecking" links before relying on them. Never describe this project as MHS-compliant, and
+don't treat the community "OpenMHS" repos as the standard.
+
 ## Architecture
 
 Seven files, one responsibility each:

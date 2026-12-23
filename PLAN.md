@@ -6,7 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-12-22 (item 26 fixed). The bench Pico runs firmware built from the user's core fork (item 24).
+Last updated 2026-12-22 (item 26 fixed; items 27-30 planned, after checking what Anthropic
+and Arm have published about the real MHS - see `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
 |---|---|---|
@@ -36,6 +37,10 @@ Last updated 2026-12-22 (item 26 fixed). The bench Pico runs firmware built from
 | 25 | Several boards: select by USB serial, exclusive open, device-id rule, driver check, identity; `list_boards.py`, `mcp_config.py` (Controller/PICO2-PLAN.md item 3) | **done**, unit-tested (181) + verified on the Pico 2: hardware suite 9/9, reboot scripts via `hwgrep://SER=`, refusals (wrong driver, busy board, ambiguous selector, bad id). Found and fixed on the way: a close-order race that crashed a server once in ~25 startups |
 | 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
 | 26 | Bug: a command whose caller stopped waiting (timeout, client cancel) left its reply for the next command; a reset mid-command held the link for 30 s | **done**, unit-tested + verified on the Pico 2 and the simulator (`late_reply_test.py`) |
+| 27 | Reference document plus operator notes, matching MHS's public "reference file" and "tags" | **planned** |
+| 28 | Shared operations layer, so every front end goes through the same safety checks | **planned**, needed by 29 |
+| 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, after 28 |
+| 30 | Conform to the real MHS spec | **blocked**: not published |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -819,6 +824,73 @@ means deciding how long a job may wait on one line.
 
 ## What's next
 
+### Toward the real MHS (items 26-30)
+
+Anthropic, Arm and HHMI Janelia have a Model Hardware Standard in a closed research
+preview. `MHS-PUBLIC.md` has the sourced facts, a comparison with this project, and the
+results of running Arm's Device Connect. In short: the spec isn't public, so compliance
+isn't possible yet. Device Connect is the one real component that is, and it can be
+targeted now.
+
+Order: 27, 28, 29 (26 is done). Items 27 and 28 are worth doing even if MHS never ships.
+
+**26. Late replies: done** - see its section above.
+
+**27. Reference document and operator notes.** MHS drivers generate a reference file from the
+device's facts plus natural-language tags its owner writes. Do the same:
+- a `device://{id}/reference` resource: what can be read, what can be set, what actions
+  exist, which limits are enforced **and by whom** (this server, grblHAL, or nobody);
+- operator notes from a file named by an environment variable: tool fitted, clamp
+  positions, what is on the bed. Label them as operator-supplied and unverified, separate
+  from the generated `description`, which stays generated-only.
+
+The layout is ours and will change when the real format is published. Keep it a thin
+rendering of `_build_capabilities()`, so that change stays cheap.
+
+**28. Shared operations layer.** The limit checks, clamping, confirmation and ownership calls
+live inside `server.py`'s MCP tool bodies. A second front end would have to copy them, and
+item 18 already showed what one missed path costs. Move them into a module with no MCP
+imports that both front ends call. This is layer 2 of "Device abstraction" below, for a
+reason that section didn't foresee: not a second device kind, but a second way in to the
+same device. Keep it grblHAL-shaped; the decision not to generalize still stands.
+
+**29. Device Connect front end (experimental).** A separate entry point that runs the shared
+layer as a Device Connect driver, in an optional extra (it needs Python 3.11 or newer; the
+core package supports 3.10). Only one process can hold the serial port, so it runs instead of
+the MCP server, and agents reach it through Arm's MCP bridge. It also gives scripts a way to
+drive the machine with our safeguards in force. Requirements, each from a test or from
+reading their code:
+- **No call may block.** Their runtime handles one command at a time per device, so a stop
+  waits behind whatever is running (5.5 s in the test). Homing and programs must return a job
+  id at once and report completion as an event. So must single lines and moves: `ok` is
+  delayed when the planner is full, and by a dwell (`G4`).
+- **Measure stop latency while busy, on the simulator and then the Pico, before calling it
+  usable.** If it can't match the MCP server's, say so in the docs or don't ship it.
+- **Localhost only by default.** Their default is LAN discovery, and in insecure mode
+  anyone on the network can call the device. Anything wider needs their authenticated setup and
+  an explicit setting.
+- **Don't base ownership on the caller id.** It comes from the message. Use a token
+  returned by `acquire_control`.
+- **Put ranges and allowed values in the descriptions**, since the generated schema drops
+  them, and validate every argument in the driver.
+- Pin the version: it's a 0.x beta that is already deprecating its first API.
+
+**30. Conform to the published spec.** Nothing to do until it exists. When it does:
+compare it with `MHS-PUBLIC.md`'s "Not published" list, then remap item 27's document and
+item 29's front end. Don't rename tools or invent a `read`/`write` layer before then.
+
+**Not doing:** targeting a community "OpenMHS" (independent designs, not the standard);
+Strands Robots (its MHS build is only for preview participants); running MHS on the
+microcontroller (no public implementation, and `MHS-PROPOSAL.md` §3's reasons for a PC-side
+server still hold).
+
+**For the user, optional:** apply to the preview again. The August call was aimed at labs and
+manufacturers, but the announcement says the next phase should cover "more of the devices
+developers build on" and names Raspberry Pi as an early adopter. A driver already verified
+on RP2040 and RP2350 hardware is a more specific case than a general request.
+
+### Everything else
+
 Everything from the original review-driven roadmap (items 1-18) is now done, and items
 19-22 added the simulator CI tier, the machine description, startup-while-moving, and
 program files. Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
@@ -833,7 +905,7 @@ hardening nobody's hit a concrete need for yet:
 - **Genuinely new scope** (`MHS-PROPOSAL.md` §4 uncertainties 2, 5, 6, all still
   unresolved by design, not by oversight - see its §6): multi-device support, a
   generalized cross-hardware-class capability-manifest schema, SSE/HTTP transport for
-  remote clients, `jobs/{job_id}` as a true subscribed resource (currently poll +
+  remote clients (item 29 would be the first network path), `jobs/{job_id}` as a true subscribed resource (currently poll +
   `progressToken` only), and notification-cadence coalescing if auto-report ever needs
   to run faster than what's been used on the bench so far.
 - **Small hardening**: pruning `_jobs`/`_subscribers` for a long-lived deployment
@@ -855,6 +927,10 @@ any of these happens:
   above, orthogonal to this one;
 - **board differences leaking into code** - `if simulator:`/`if pico:` branches in
   `server.py` or `scripts/`.
+
+**Update 2026-12-22:** item 28 needs part of this for a different reason, a second front end
+to the same device. It extracts layer 2 below, still grblHAL-shaped, and doesn't add a
+general interface.
 
 What the seam looks like today, so that decision starts from facts rather than a re-read of
 `server.py`. **Everything `server.py` uses from `grbl_link.py`:**
