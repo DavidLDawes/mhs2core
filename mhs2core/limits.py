@@ -1,6 +1,6 @@
 """Per-axis soft position limits and velocity/acceleration ceilings.
 
-Config-driven (`MHS_LIMITS_CONFIG`, loaded by server.py), enforced by server.py
+Config-driven (`MHS_LIMITS_CONFIG`), loaded and enforced by operations.py
 *before* anything is sent to the controller - independent of grblHAL's own `$20`
 soft-limits/`$130`-`$132` max-travel machinery, which this project doesn't rely on
 for that: a `$`-setting is one `set_setting()` call away from being changed, and
@@ -21,10 +21,10 @@ Two different responses, deliberately not the same:
 
 An axis with no entry in the loaded config is unrestricted - this module never
 invents a default ceiling. `MHS_LIMITS_CONFIG` not being set at all means no axis is
-restricted; server.py logs a warning at startup either way so that isn't silent.
+restricted; operations.py logs a warning at startup either way so that isn't silent.
 
 No I/O here, same convention as parsing.py and ownership.py - `from_dict()` takes an
-already-parsed dict; reading the JSON file itself is server.py's job.
+already-parsed dict; reading the JSON file itself is operations.py's job.
 """
 
 from __future__ import annotations

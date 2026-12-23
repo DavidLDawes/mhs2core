@@ -1,26 +1,32 @@
-"""Unit tests for how server.py applies MHS_LIMITS_CONFIG: the setting-line clamp, the
-check of the controller's own settings, and _motion_words()'s position check.
+"""Unit tests for operations.py: how MHS_LIMITS_CONFIG is applied, who may command the
+machine, programs, status updates, and startup.
 
-No hardware/MCP transport needed - importing mhs2core.server itself
-doesn't touch a serial port (that only happens inside app_lifespan, when the server
-actually starts serving). This is the code path that a real bug was found in while
+No hardware and no MCP needed. The setting-line clamp is where a real bug was found while
 verifying MHS_LIMITS_CONFIG on hardware: run_gcode_line() could write a $110-$117/
-$120-$127 setting directly, bypassing the clamp set_setting() had - see PLAN.md
-item 18.
+$120-$127 setting directly, bypassing the clamp set_setting() had - see PLAN.md item 18.
 """
+
+import asyncio
+import json
+import subprocess
+import sys
 
 import pytest
 
+from mhs2core import operations
+from mhs2core.capabilities import ACCELERATION_SETTING_BASE, MAX_RATE_SETTING_BASE
 from mhs2core.grbl_link import GrblStatus
 from mhs2core.limits import LimitExceeded, LimitsConfig
-from mhs2core.server import (
-    ACCELERATION_SETTING_BASE,
-    MAX_RATE_SETTING_BASE,
+from mhs2core.operations import (
+    GATED_OPERATIONS,
+    Config,
+    Machine,
     _axis_for_setting,
     _clamp_setting_line,
     _motion_words,
     limits_problem,
 )
+from mhs2core.ownership import ControlClaimed
 
 
 def make_config() -> LimitsConfig:
@@ -216,61 +222,208 @@ async def test_an_unreadable_offset_is_an_error_not_a_guess():
 # ------------------------------------------------------------ programs
 
 
-class ProgramLink:
-    def __init__(self, fail=None):
-        self.sent, self.fail = [], fail
+class RecordingLink:
+    """Accepts everything and remembers it."""
+
+    connected = True
+    resolved = None
+    port = "FAKE"
+
+    def __init__(self, fail=None, replies=None):
+        self.sent, self.fail, self.replies, self.closed = [], fail, replies or {}, False
+
+    async def connect(self):
+        pass
+
+    async def close(self):
+        self.closed, self.connected = True, False
 
     async def send_command(self, line, **kwargs):
         if self.fail:
             raise self.fail
         self.sent.append(line)
-        return []
+        return self.replies.get(line, [])
+
+    async def send_realtime(self, cmd):
+        self.sent.append(cmd)
+
+    async def request_status(self, timeout=3.0):
+        self.sent.append("?")
+        return GrblStatus(state="Idle", machine_position=[0.0, 0.0, 0.0])
+
+    async def get_auto_report_interval(self):
+        return 0
 
 
-def program_context(link):
-    from types import SimpleNamespace
-
-    lifespan = SimpleNamespace(link=link, limits=make_config())
-    request = SimpleNamespace(lifespan_context=lifespan, session=object(), meta=None)
-    return SimpleNamespace(request_context=request, request_id=1)
+def machine_on(link, limits=None, **config) -> Machine:
+    machine = Machine(Config(**config))
+    machine._link, machine.limits = link, limits or LimitsConfig(axes={})
+    return machine
 
 
-async def finished(job_id):
-    import asyncio
-
-    from mhs2core import server
-
+async def finished(machine, job_id):
     for _ in range(100):
-        if server._jobs[job_id].state != "running":
+        if machine.job(job_id)["state"] != "running":
             break
         await asyncio.sleep(0)
-    return server._jobs[job_id]
+    return machine.job(job_id)
 
 
 @pytest.mark.asyncio
 async def test_a_program_with_a_refused_line_does_not_start():
-    from mhs2core import server
-
-    link, before = ProgramLink(), len(server._jobs)
+    link = RecordingLink()
+    machine = machine_on(link, make_config())
     with pytest.raises(LimitExceeded):
-        await server.run_gcode_program(program_context(link), program="G4 P0\n$RST=$\nG4 P0")
-    assert link.sent == [] and len(server._jobs) == before
+        await machine.run_gcode_program("me", program="G4 P0\n$RST=$\nG4 P0")
+    assert link.sent == [] and machine._jobs == {}
 
 
 @pytest.mark.asyncio
 async def test_a_program_cannot_raise_a_ceiling():
-    from mhs2core import server
-
-    link = ProgramLink()
-    started = await server.run_gcode_program(program_context(link), program="$110=9999\nG4 P0")
-    assert (await finished(started["job_id"])).state == "completed"
+    link = RecordingLink()
+    machine = machine_on(link, make_config())
+    started = await machine.run_gcode_program("me", program="$110=9999\nG4 P0")
+    assert (await finished(machine, started["job_id"]))["state"] == "completed"
     assert link.sent == ["$110=200.0", "G4 P0"]
 
 
 @pytest.mark.asyncio
 async def test_an_unexpected_error_fails_the_job_instead_of_leaving_it_running():
-    from mhs2core import server
+    machine = machine_on(RecordingLink(fail=ValueError("odd")))
+    started = await machine.run_gcode_program("me", program="G4 P0")
+    job = await finished(machine, started["job_id"])
+    assert (job["state"], job["error"], job["lines_sent"]) == ("failed", "odd", 0)
 
-    started = await server.run_gcode_program(program_context(ProgramLink(ValueError("odd"))), program="G4 P0")
-    job = await finished(started["job_id"])
-    assert (job.state, job.error, job.lines_sent) == ("failed", "odd", 0)
+
+@pytest.mark.asyncio
+async def test_a_long_program_needs_confirming():
+    link = RecordingLink()
+    machine = machine_on(link, confirm_line_threshold=2)
+    program = "G4 P0\n" * 3
+    preview = await machine.run_gcode_program("me", program=program)
+    assert preview["status"] == "confirmation_required" and link.sent == [] and machine._jobs == {}
+    started = await machine.run_gcode_program("me", program=program, confirm=True)
+    assert (await finished(machine, started["job_id"]))["lines_sent"] == 3
+
+
+@pytest.mark.asyncio
+async def test_a_failing_progress_callback_does_not_stop_the_program():
+    calls = []
+
+    async def on_progress(sent, total):
+        calls.append((sent, total))
+        if sent == 2:
+            raise ConnectionError("client gone")
+
+    machine = machine_on(RecordingLink())
+    started = await machine.run_gcode_program("me", program="G4 P0\n" * 4, on_progress=on_progress)
+    assert (await finished(machine, started["job_id"]))["state"] == "completed"
+    assert calls == [(1, 4), (2, 4)]
+
+
+@pytest.mark.asyncio
+async def test_a_cancelled_job_sends_nothing_more():
+    link = RecordingLink()
+    machine = machine_on(link)
+    started = await machine.run_gcode_program("me", program="G4 P0\n" * 4)
+    assert machine.cancel_job(started["job_id"]) == "cancelled"
+    await asyncio.sleep(0.01)
+    assert link.sent == []
+
+
+# ------------------------------------------------------------- control
+
+COMMANDING = {
+    "run_gcode_line": ("G4 P0",),
+    "set_setting": (0, "5"),
+    "run_gcode_program": ("G4 P0",),
+    "move_axis": ("X", 1.0),
+    "jog": ("X", 1.0, 100.0),
+    "home": (),
+    "enable_native_auto_report": (200,),
+}
+
+
+@pytest.mark.asyncio
+async def test_commanding_operations_are_refused_while_someone_else_has_control():
+    assert GATED_OPERATIONS == set(COMMANDING)
+    link = RecordingLink()
+    machine = machine_on(link)
+    machine.acquire_control("other")
+    for name, args in COMMANDING.items():
+        with pytest.raises(ControlClaimed):
+            await getattr(machine, name)("me", *args)
+    assert link.sent == []
+    machine.release_control("other")
+    await machine.run_gcode_line("me", "G4 P0")
+    assert link.sent == ["G4 P0"]
+
+
+@pytest.mark.asyncio
+async def test_stopping_never_needs_control():
+    link = RecordingLink()
+    machine = machine_on(link)
+    machine.acquire_control("other")
+    started = await machine.run_gcode_program("other", program="G4 P0\n" * 3)
+    assert machine.cancel_job(started["job_id"]) == "cancelled"
+    await machine.send_realtime_command("feed_hold")
+    await machine.emergency_stop()
+    assert link.sent == ["feed_hold", "reset"]
+
+
+# ------------------------------------------------------ status updates
+
+
+@pytest.mark.asyncio
+async def test_polling_runs_only_while_wanted_and_not_pushed():
+    link = RecordingLink()
+    machine = machine_on(link, state_poll_ms=0)
+    machine.watch_state(True)
+    await asyncio.sleep(0.01)
+    assert link.sent
+    machine.watch_state(False)
+    await asyncio.sleep(0.01)
+    link.sent.clear()
+    await asyncio.sleep(0.01)
+    assert link.sent == [] and machine._poll_task is None
+    machine._native_reports = True
+    machine.watch_state(True)
+    assert machine._poll_task is None
+
+
+# ------------------------------------------------------------- startup
+
+
+def test_config_from_env():
+    assert Config.from_env({}) == Config()
+    config = Config.from_env(
+        {"MHS_SERIAL_PORT": "COM7", "MHS_EXPECT_DRIVER": "", "MHS_STATE_POLL_MS": "50", "MHS_CLAIM_TIMEOUT_S": "1.5"}
+    )
+    assert (config.serial_port, config.expect_driver) == ("COM7", None)
+    assert (config.state_poll_ms, config.claim_timeout_s) == (50, 1.5)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "config, reason",
+    [({"expect_driver": "RP2040"}, "expected 'RP2040'"), ({"limits": True}, "above X's ceiling")],
+)
+async def test_a_refused_start_closes_the_link(monkeypatch, tmp_path, config, reason):
+    link = RecordingLink(replies={"$I": ["[DRIVER:RP2350@150MHz]"], "$$": ["$110=500.000", "$120=5.000"]})
+    monkeypatch.setattr(operations, "GrblLink", lambda *args, **kwargs: link)
+    if config.pop("limits", False):
+        path = tmp_path / "limits.json"
+        path.write_text(json.dumps({"X": {"min": 0, "max": 20, "max_velocity": 200, "max_acceleration": 5}}))
+        config["limits_path"] = str(path)
+    machine = Machine(Config(serial_port="FAKE", **config))
+    with pytest.raises(RuntimeError, match=reason):
+        await machine.start()
+    assert link.closed
+
+
+def test_no_front_end_is_imported():
+    code = (
+        "import sys, mhs2core.operations; "
+        "sys.exit(any(m.split('.')[0] == 'mcp' or m == 'mhs2core.server' for m in sys.modules))"
+    )
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0

@@ -20,6 +20,13 @@ import pytest
 import pytest_asyncio
 
 from mhs2core.grbl_link import GrblCommandError, GrblLink, GrblLinkError, GrblStatus
+from mhs2core.operations import Config, Machine
+
+
+def on(link) -> Machine:
+    machine = Machine(Config())
+    machine._link = link
+    return machine
 
 
 class FakeTransport:
@@ -765,22 +772,16 @@ async def test_reply_with_nothing_outstanding_is_dropped(linked):
 
 
 @pytest.mark.asyncio
-async def test_home_waits_longer_than_an_ordinary_command(monkeypatch):
-    from types import SimpleNamespace
-
-    from mhs2core import server
-
+async def test_home_waits_longer_than_an_ordinary_command():
     sent = []
 
     class Link:
         async def send_command(self, line, timeout=30.0):
             sent.append((line, timeout))
 
-    monkeypatch.setattr(server, "_link", lambda ctx: Link())
-    ctx = SimpleNamespace(request_context=SimpleNamespace(session=object()))
-    assert await server.home(ctx, axes="xy") == "ok"
-    assert sent == [("$HXY", server.HOMING_TIMEOUT_S)]
-    assert server.HOMING_TIMEOUT_S > 30
+    await on(Link()).home(object(), axes="xy")
+    assert sent == [("$HXY", Config().homing_timeout_s)]
+    assert Config().homing_timeout_s > 30
 
 
 # ------------------------------------------------- server startup while not Idle
@@ -791,7 +792,7 @@ async def test_startup_read_retries_while_the_controller_is_not_idle(linked):
     """Regression test: server startup reads $481 with `$$`, which grblHAL rejects with
     error:8 unless Idle. A server started mid-move used to fail to start at all
     (found on the Pico, now also scripts/startup_while_moving_test.py)."""
-    from mhs2core.server import _read_auto_report_interval_when_idle
+    from mhs2core.operations import _read_auto_report_interval_when_idle
 
     link, transport = linked
     transport.answer_writes(["error:8"], ["$481=200", "ok"])  # still moving, then Idle
@@ -801,7 +802,7 @@ async def test_startup_read_retries_while_the_controller_is_not_idle(linked):
 
 @pytest.mark.asyncio
 async def test_startup_read_raises_other_errors_immediately(linked):
-    from mhs2core.server import _read_auto_report_interval_when_idle
+    from mhs2core.operations import _read_auto_report_interval_when_idle
 
     link, transport = linked
     transport.answer_writes(["error:3"])
@@ -812,7 +813,7 @@ async def test_startup_read_raises_other_errors_immediately(linked):
 
 @pytest.mark.asyncio
 async def test_startup_read_gives_up_with_a_clear_error_if_never_idle(linked):
-    from mhs2core.server import _read_auto_report_interval_when_idle
+    from mhs2core.operations import _read_auto_report_interval_when_idle
 
     link, transport = linked
     transport.answer_writes(*[["error:8"]] * 10)
@@ -827,10 +828,8 @@ async def test_startup_read_gives_up_with_a_clear_error_if_never_idle(linked):
 async def test_state_reports_a_status_timeout_as_unresponsive_not_disconnected(linked):
     """Regression test: a `?` with no reply on a live link used to come back as
     "Disconnected", indistinguishable from a dropped connection (PLAN.md item 21)."""
-    from mhs2core.server import _read_state
-
     link, _ = linked
-    state = await _read_state(link, timeout=0.05)
+    state = await on(link).state(timeout=0.05)
     assert state["state"] == "Unresponsive"
     assert "no status report" in state["error"]
     assert link.connected is True
@@ -838,13 +837,11 @@ async def test_state_reports_a_status_timeout_as_unresponsive_not_disconnected(l
 
 @pytest.mark.asyncio
 async def test_state_reports_a_drop_during_the_request_as_disconnected(sequencer):
-    from mhs2core.server import _read_state
-
     transport = FakeTransport()
     sequencer.push(transport)
     link = GrblLink("FAKE")
     await link.connect()
-    task = asyncio.create_task(_read_state(link, timeout=1.0))
+    task = asyncio.create_task(on(link).state(timeout=1.0))
     await asyncio.sleep(0)
     transport.feed_eof()
     assert (await task)["state"] == "Disconnected"
@@ -853,10 +850,8 @@ async def test_state_reports_a_drop_during_the_request_as_disconnected(sequencer
 
 @pytest.mark.asyncio
 async def test_state_passes_a_real_status_report_through(linked):
-    from mhs2core.server import _read_state
-
     link, transport = linked
-    task = asyncio.create_task(_read_state(link))
+    task = asyncio.create_task(on(link).state())
     await asyncio.sleep(0)
     transport.feed("<Run|MPos:1.000,0.000,0.000|FS:200,0>")
     state = await task

@@ -1,7 +1,7 @@
 """device://{id}/reference: one Markdown document saying what this device can be read for,
 what can be set, what it can do, which limits apply and *who* enforces each one.
 
-A thin rendering of facts gathered elsewhere: server.py's _build_capabilities(), and the
+A thin rendering of facts gathered elsewhere: capabilities.py's build_capabilities(), and the
 resources and tools it has registered. Anthropic/Arm's MHS drivers generate a "reference
 file" with the same purpose, but its format isn't published (MHS-PUBLIC.md), so this layout
 is this project's own and will change when it is. Keep facts out of here: a new one

@@ -1,4 +1,4 @@
-"""Unit tests for server.py's _read_program_file() - run_gcode_program(file=)'s
+"""Unit tests for operations.py's _read_program_file() - run_gcode_program(file=)'s
 confinement to MHS_PROGRAM_DIR. Real files in pytest's tmp_path; no hardware.
 
 The tool is agent-driven, so these are the tests that keep it from becoming a way to
@@ -9,7 +9,7 @@ import os
 
 import pytest
 
-from mhs2core.server import _read_program_file
+from mhs2core.operations import _read_program_file
 
 MAX = 10_000
 

@@ -10,7 +10,7 @@ arbitrate between).
 Deliberately narrow: this gates the tools that command *motion or a disruptive
 reboot* (`run_gcode_line`, `move_axis`, `home`, `enable_native_auto_report`), not
 reads, and not `send_realtime_command`/`emergency_stop` - a safety control must
-never depend on having claimed the machine first. See server.py's tool docstrings.
+never depend on having claimed the machine first. See `@gated` in operations.py.
 
 One claim at a time. A claim that goes quiet (the owning session crashed or
 disconnected without calling release()) expires after `timeout_s` with no gated

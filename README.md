@@ -78,7 +78,7 @@ way regardless of which tool sends it - `set_setting`, `run_gcode_line`, and
 move within the ceiling too (G0 has no `F` word of its own - its rate comes from
 `$110`-`$117` directly) and what stops the ceiling from being bypassed by writing the
 setting as a plain line instead of calling `set_setting`. An axis absent from the config
-is unrestricted; unset entirely, nothing is restricted - see `mhs2core/server.py`'s module
+is unrestricted; unset entirely, nothing is restricted - see `mhs2core/operations.py`'s module
 docstring.
 
 The range is in machine coordinates, in mm. `move_axis` takes work coordinates, so an active
