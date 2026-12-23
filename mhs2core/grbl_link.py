@@ -19,6 +19,13 @@ Only one line command may be in flight at a time (the controller's line parser i
 strictly synchronous), enforced here with a lock. Realtime bytes and `?` may be sent
 at any time, including while a line command is outstanding.
 
+Replies carry nothing that says which line they answer; only their order does. So a
+caller that stops waiting (timeout, or the MCP client cancelling the call) doesn't end
+its command: the reply is still owed. The link remembers that (`_Command`), discards the
+reply when it comes, and sends no other line until then. A reset is the exception: core
+drops the interrupted line without ever answering it (`if(ABORTED) break;`, protocol.c)
+and prints its welcome banner, which is what ends the wait here.
+
 This link also reconnects on its own if the controller disconnects - unplugged, a
 driver-triggered reset, or a deliberate `reboot()` (see `set_auto_report_interval()`) -
 retrying the same port with backoff until it comes back. Confirmed on hardware across
@@ -38,9 +45,10 @@ bytes arrive, on every OS, with no polling.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 import threading
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 
 import serial
@@ -67,12 +75,24 @@ REALTIME_BYTES = {
     "jog_cancel": b"\x85",  # CMD_JOG_CANCEL
 }
 
+# How long after a welcome banner the line in flight may still be answered before it is
+# taken to have been killed by a reset.
+RESET_GRACE_S = 1.0
+# core greets a new USB connection with the same banner, from a task it delays by 200 ms
+# (stream_usb_linestate_changed(), core/stream.c). A banner this soon after connecting is
+# taken to be that greeting, not a reset, unless this link sent a reset itself.
+GREETING_S = 2.0
+
 # Reconnect backoff schedule (seconds); the last value repeats for as long as the
 # port stays unavailable.
 RECONNECT_BACKOFF = (0.5, 1.0, 2.0, 5.0)
 
 _STATUS_RE = re.compile(r"^<([A-Za-z]+)\|(.*)>$")
+# core's report_init_message(), printed after every reset - and as a greeting on every new
+# USB connection (see GREETING_S).
+_BANNER_RE = re.compile(r"^Grbl(HAL)? \S+ \[")
 _DISCONNECTED_REPLY = "__disconnected__"
+_RESET_REPLY = "__reset__"
 
 
 class GrblLinkError(Exception):
@@ -226,6 +246,17 @@ class GrblStatus:
         return cls(state=state, fields=fields, machine_position=mpos)
 
 
+@dataclass(eq=False)
+class _Command:
+    """One line on the wire, from being written until nothing more is owed for it."""
+
+    line: str
+    replies: asyncio.Queue[tuple[list[str], str]] = field(default_factory=asyncio.Queue)
+    answered: bool = False  # replied to, or known never to be (reset, disconnect)
+    abandoned: bool = False  # the caller stopped waiting before it was answered
+    settled: asyncio.Event = field(default_factory=asyncio.Event)  # answered after that
+
+
 class GrblLink:
     """One connection to one grblHAL controller - reconnects on its own if it drops.
 
@@ -259,7 +290,11 @@ class GrblLink:
         self._closing = False
         self._cmd_lock = asyncio.Lock()
         self._pending_lines: list[str] = []
-        self._reply_queue: asyncio.Queue[tuple[list[str], str]] = asyncio.Queue()
+        # The line the next ok/error belongs to. Outlives its caller if abandoned.
+        self._current: _Command | None = None
+        self._reset_timer: asyncio.TimerHandle | None = None
+        self._reset_sent = False  # ctrl-X sent, its banner not seen yet
+        self._opened_at = 0.0
         self._status_waiters: list[asyncio.Future[GrblStatus]] = []
         self.connected = False
         self.latest_status: GrblStatus | None = None
@@ -284,6 +319,7 @@ class GrblLink:
                 pass
         if self._reader_task is not None:
             self._reader_task.cancel()
+        self._cancel_reset_timer()
         if self._writer is not None:
             self._writer.close()
 
@@ -293,6 +329,8 @@ class GrblLink:
         resolved = await asyncio.to_thread(resolve_port, self.port)
         self._reader, self._writer = await _open_transport(url=resolved.device, baudrate=self.baud)
         self.resolved = resolved
+        self._reset_sent = False
+        self._opened_at = asyncio.get_running_loop().time()
         self._reader_task = asyncio.create_task(self._reader_loop())
         self.connected = True
         if self._on_connection_change is not None:
@@ -328,16 +366,11 @@ class GrblLink:
         self._writer = None
         self._pending_lines = []
         self._fail_waiters(GrblLinkError("disconnected"))
-        # Only wake a send_command()/reboot() that is actually waiting right now (the
-        # lock is held while one is in flight). A disconnect with no command in flight
-        # - an unplug or reset while idle - must NOT enqueue a sentinel here: with
-        # nothing to consume it immediately, it would sit in the queue and be wrongly
-        # handed to the next, unrelated send_command() as if *that* command had
-        # failed. Confirmed this bug on hardware: a command sent right after a
-        # reconnect picked up a stale sentinel from the reboot that preceded it (back
-        # when reboot() didn't hold the lock).
-        if self._cmd_lock.locked():
-            self._reply_queue.put_nowait(([], _DISCONNECTED_REPLY))
+        # Only reaches a command that is actually on the wire. A disconnect with none -
+        # an unplug or reset while idle - must leave nothing behind for the next,
+        # unrelated command to pick up. That was a real bug, confirmed on hardware, when
+        # replies went through one queue shared by all commands.
+        self._deliver([], _DISCONNECTED_REPLY)
         if self._on_connection_change is not None:
             asyncio.create_task(self._on_connection_change(False))
 
@@ -376,13 +409,86 @@ class GrblLink:
             self.latest_alarm = line
             return
         if line == "ok" or line.startswith("error:"):
-            self._reply_queue.put_nowait((self._pending_lines, line))
-            self._pending_lines = []
+            output, self._pending_lines = self._pending_lines, []
+            self._deliver(output, line)
             return
+        was_reset = bool(_BANNER_RE.match(line)) and self._banner_means_reset()
+        if self._current is not None and not self._current.answered:
+            # After a reset the line in flight is never answered - unless it reached the
+            # controller just after the reset, and its reply is still coming. So give it
+            # a moment, restarted by any further output, instead of failing it at once.
+            if was_reset or self._reset_timer is not None:
+                self._cancel_reset_timer()
+                self._reset_timer = asyncio.get_running_loop().call_later(
+                    RESET_GRACE_S, self._on_reset_unanswered
+                )
         # Everything else: banner text, `[...]` bracket messages ($I/$SED output),
         # `$n=value` settings dump lines - all belong to whatever line command is
         # currently in flight, collected until its terminating ok/error.
         self._pending_lines.append(line)
+
+    def _deliver(self, output: list[str], reply: str) -> None:
+        """Give a reply to the command it belongs to, or drop it if nobody's waiting."""
+        self._cancel_reset_timer()
+        cmd = self._current
+        if cmd is None:
+            return
+        cmd.answered = True
+        cmd.replies.put_nowait((output, reply))
+        if cmd.abandoned:
+            self._current = None
+            cmd.settled.set()
+
+    def _banner_means_reset(self) -> bool:
+        """Tell a reset's banner from the greeting on a new USB connection. Getting this
+        wrong is not harmless: a slow line running when the greeting arrived was declared
+        lost, and its real reply then went to the next command (seen on a Pico 2)."""
+        if self._reset_sent:
+            self._reset_sent = False
+            return True
+        return asyncio.get_running_loop().time() - self._opened_at > GREETING_S
+
+    def _cancel_reset_timer(self) -> None:
+        if self._reset_timer is not None:
+            self._reset_timer.cancel()
+            self._reset_timer = None
+
+    def _on_reset_unanswered(self) -> None:
+        self._pending_lines = []  # partial output of the line the reset killed
+        self._deliver([], _RESET_REPLY)
+
+    @contextlib.asynccontextmanager
+    async def _exchange(self, line: str, deadline: float) -> AsyncIterator[_Command]:
+        """Hold the line channel for one command: write `line`, yield it for its caller to
+        await replies on, and on the way out - however that happens, including
+        cancellation - keep track of a reply that is still owed."""
+        async with self._cmd_lock:
+            await self._wait_for_owed_reply(line, deadline)
+            if not self.connected or self._writer is None:
+                raise GrblLinkError("not connected")
+            cmd = self._current = _Command(line)
+            try:
+                self._writer.write((line.rstrip("\r\n") + "\n").encode())
+                yield cmd
+            finally:
+                if cmd.answered:
+                    self._current = None
+                else:
+                    cmd.abandoned = True
+
+    async def _wait_for_owed_reply(self, line: str, deadline: float) -> None:
+        owed = self._current
+        if owed is None:
+            return
+        remaining = deadline - asyncio.get_running_loop().time()
+        try:
+            await asyncio.wait_for(owed.settled.wait(), max(remaining, 0))
+        except asyncio.TimeoutError as e:
+            raise GrblLinkError(
+                f"{line!r} was not sent: the controller still hasn't answered {owed.line!r}. "
+                "It is probably still executing it; if it is stuck, a reset (emergency_stop) "
+                "clears this"
+            ) from e
 
     def _fail_waiters(self, exc: Exception) -> None:
         for fut in self._status_waiters:
@@ -391,19 +497,25 @@ class GrblLink:
         self._status_waiters = []
 
     async def send_command(self, line: str, timeout: float = 30.0) -> list[str]:
-        """Send one line command, wait for its ok/error, return the lines before it."""
+        """Send one line command, wait for its ok/error, return the lines before it.
+
+        Raises GrblLinkError if there's no reply within `timeout`. That doesn't stop the
+        controller, which may well still be executing the line; until it answers, later
+        calls wait and then fail without sending anything (see the module docstring).
+        """
         if not self.connected or self._writer is None:
             raise GrblLinkError("not connected")
-        payload = (line.rstrip("\r\n") + "\n").encode()
-        async with self._cmd_lock:
-            self._writer.write(payload)
+        loop = asyncio.get_running_loop()
+        async with self._exchange(line, loop.time() + timeout) as cmd:
             await self._writer.drain()
             try:
-                output, reply = await asyncio.wait_for(self._reply_queue.get(), timeout)
+                output, reply = await asyncio.wait_for(cmd.replies.get(), timeout)
             except asyncio.TimeoutError as e:
                 raise GrblLinkError(f"no reply to {line!r} within {timeout}s") from e
         if reply == _DISCONNECTED_REPLY:
             raise GrblLinkError(f"disconnected while waiting for a reply to {line!r}")
+        if reply == _RESET_REPLY:
+            raise GrblLinkError(f"the controller was reset before it answered {line!r}")
         if reply.startswith("error:"):
             raise GrblCommandError(line.strip(), reply, output)
         return output
@@ -418,6 +530,8 @@ class GrblLink:
             raise ValueError(
                 f"unknown realtime command {name!r}; choose one of {sorted(REALTIME_BYTES)}"
             ) from None
+        if name == "reset":
+            self._reset_sent = True
         self._writer.write(data)
         await self._writer.drain()
 
@@ -469,26 +583,22 @@ class GrblLink:
         grblHAL/Simulator, replies `error:3`), or GrblLinkError if it neither refuses nor
         disconnects within `timeout`.
 
-        Holds `_cmd_lock` for the whole wait, like send_command(), for two reasons: no
-        other line can interleave with a reboot, and any reply the controller does send
-        is consumed here rather than left in the reply queue. An earlier version wrote
-        `$REBOOT` without the lock and never read a reply, so a controller that answered
-        instead of dropping the port had that answer handed to the *next*, unrelated
-        command - the same bug class as the stale disconnect sentinel (see
-        `_mark_disconnected()`). Found by running scripts/native_autoreport_test.py
-        against grblHAL/Simulator. Holding the lock is also what makes
-        `_mark_disconnected()` enqueue the sentinel this method waits on.
+        Goes through `_exchange()` like send_command(), so no other line can interleave
+        with a reboot, and any reply the controller does send is consumed here. An earlier
+        version wrote `$REBOOT` without the lock and never read a reply, so a controller
+        that answered instead of dropping the port had that answer handed to the *next*,
+        unrelated command. Found by running scripts/native_autoreport_test.py against
+        grblHAL/Simulator.
         """
         if not self.connected or self._writer is None:
             raise GrblLinkError("not connected")
         loop = asyncio.get_running_loop()
-        async with self._cmd_lock:
-            self._writer.write(b"$REBOOT\n")
+        deadline = loop.time() + timeout
+        async with self._exchange("$REBOOT", deadline) as cmd:
             try:
                 await self._writer.drain()
             except Exception:
                 pass  # the port may already be gone by the time this flushes
-            deadline = loop.time() + timeout
             while True:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
@@ -496,7 +606,7 @@ class GrblLink:
                         f"controller neither refused nor disconnected within {timeout}s of $REBOOT"
                     )
                 try:
-                    output, reply = await asyncio.wait_for(self._reply_queue.get(), remaining)
+                    output, reply = await asyncio.wait_for(cmd.replies.get(), remaining)
                 except asyncio.TimeoutError:
                     continue
                 if reply == _DISCONNECTED_REPLY:

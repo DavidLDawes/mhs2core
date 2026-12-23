@@ -16,6 +16,11 @@ by path when explaining *why* the protocol behaves a certain way.
 update it (status table + the relevant section) when you finish something or learn
 something non-obvious, the same way `core/PLAN.md` is maintained in the sibling repo.
 
+"MHS" here is this project's own name. Anthropic and Arm's **Model Hardware Standard** is a
+separate thing whose spec isn't public. `MHS-PUBLIC.md` holds the sourced facts; recheck its
+"Rechecking" links before relying on them. Never describe this project as MHS-compliant, and
+don't treat the community "OpenMHS" repos as the standard.
+
 ## Architecture
 
 Seven files, one responsibility each:
@@ -83,11 +88,10 @@ Seven files, one responsibility each:
 - **`GrblLink` reconnects on its own.** A supervisor task detects a drop (unplugged, a
   driver-triggered reset, `reboot()`) and retries the same port with backoff
   (`RECONNECT_BACKOFF`) until it reopens; callers don't need to recreate a `GrblLink` after a
-  disconnect. `_mark_disconnected()` only enqueues its "disconnected" reply sentinel when
-  `_cmd_lock.locked()` - i.e. an actual `send_command()`/`reboot()` is waiting on it right
-  now. Keep that guard if you touch this: without it, a disconnect that happens with nothing
-  in flight (an unplug or reset while idle) leaves the sentinel to be wrongly consumed by
-  whatever unrelated command runs next after reconnecting - a real bug, found and fixed this
+  disconnect. `_mark_disconnected()` delivers its "disconnected" reply only to the command on
+  the wire (`_current`), if any. Keep it that way if you touch this: when it went into a
+  shared queue, a disconnect with nothing in flight (an unplug or reset while idle) left the
+  sentinel to be wrongly consumed by whatever unrelated command ran next after reconnecting - a real bug, found and fixed this
   way (see `PLAN.md`), and now a regression test too
   (`tests/test_grbl_link_transport.py::test_disconnect_with_nothing_in_flight_does_not_leave_a_stale_sentinel`) -
   no hardware needed to catch it coming back.
@@ -106,9 +110,16 @@ Seven files, one responsibility each:
   `ok`/`error:N`, leaves that reply for the *next* command. `reboot()` used to do exactly
   this - harmless on the Pico (the port vanishes first) but, against a controller that
   answers `$REBOOT` (grblHAL/Simulator's `error:3`), the next command got blamed for it. It
-  now holds `_cmd_lock` and returns only once the disconnect is actually seen (`error:N`
-  raises; see `PLAN.md` item 19). Only realtime bytes (`send_realtime()`, `?`) may skip
+  now goes through `_exchange()` and returns only once the disconnect is actually seen
+  (`error:N` raises; see `PLAN.md` item 19). **Write lines only through `_exchange()`**: it
+  also covers a caller that stops waiting (timeout, or a cancelled MCP call). The reply is
+  then still owed, so nothing else is sent until it arrives, or a reset or disconnect rules
+  it out (item 26). Don't "recover" by assuming a reply is lost. Only realtime bytes (`send_realtime()`, `?`) may skip
   the lock, since they get no line reply at all.
+- **core's welcome banner means two things**: a reset (the line in flight will never be
+  answered), or a greeting 200 ms after a USB connection opens (it still will be).
+  `_banner_means_reset()` tells them apart. The simulator doesn't send the greeting this
+  way, so test changes here on a board (`scripts/late_reply_test.py`, which moves nothing).
 - Scope honestly. `home`'s selective-axis support and the `.../state` subscribe path are
   deliberately thinner than the full design in `MHS-PROPOSAL.md` - each says so in its own
   docstring, with a pointer to what's deferred and why. `capabilities` documents the one
@@ -214,8 +225,8 @@ Seven files, one responsibility each:
   test that logic, only `scripts/*.py` below do, for confirming the real firmware's
   actual behavior rather than this project's own code.
 - `scripts/*.py` take a port argument: `COM6` for the Pico, or `socket://127.0.0.1:<port>`
-  for grblHAL/Simulator. Six of them (`smoke`, `ownership`, `subscribe`, `program`,
-  `confirm`, `limits`) also run against a pinned Simulator in CI via
+  for grblHAL/Simulator. Eight of them (`smoke`, `ownership`, `subscribe`, `program`,
+  `confirm`, `limits`, `startup_while_moving`, `late_reply`) also run against a pinned Simulator in CI via
   `scripts/simulator_suite.sh` (Linux/macOS/Docker; see its header for the flags and
   gotchas). A simulator pass is **not** a hardware pass: `reconnect_test.py` and
   `native_autoreport_test.py` can only pass on the Pico (the Simulator can't reboot), and

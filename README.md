@@ -1,7 +1,9 @@
 # mhs2core
 
 An MCP server for grblHAL-based hardware — MHS ("MCP-like Hardware Server"), talking to a
-grblHAL controller over USB serial. See `MHS-PROPOSAL.md` for the design this implements
+grblHAL controller over USB serial. This is an independent project, not an implementation of
+Anthropic and Arm's Model Hardware Standard, whose spec isn't public yet; `MHS-PUBLIC.md`
+tracks that and how this project compares. See `MHS-PROPOSAL.md` for the design this implements
 (and its own §6 for how the finished build maps back onto that design) and `PLAN.md` for
 what's built, what was learned building it, and what's next.
 
@@ -33,7 +35,7 @@ to `main` and every pull request, as two parallel jobs:
 - **test**: installs the package on Python 3.12 and runs the unit suite with pytest.
 - **simulator**: checks out the grblHAL Simulator fork at a pinned commit, builds it with
   CMake, then runs the hardware scripts (smoke, ownership, subscriptions, program streaming,
-  confirmation, limits and startup-while-moving) against it through
+  confirmation, limits, startup-while-moving and late replies) against it through
   `scripts/simulator_suite.sh`. Real grblHAL firmware logic is exercised on every change
   with no board attached; the few behaviors only real hardware has (reboot and reconnect,
   aux pins, real timing) are still checked on the bench.
@@ -124,6 +126,10 @@ at a JSON file of per-axis position/velocity/acceleration limits; see `limits.ex
 and the "per-axis limits" note above. If the controller is still moving when the server
 starts, startup waits up to `MHS_STARTUP_IDLE_WAIT_S` (default 30) seconds for it to go
 Idle, instead of failing.
+
+`MHS_HOMING_TIMEOUT_S` (default 300) is how long `home` waits for the homing cycle to
+finish. If any command outlasts its wait or is cancelled, the machine keeps going, and
+nothing else is sent until the controller answers or is reset.
 
 ### Several boards
 
@@ -277,13 +283,22 @@ straight away, then moves back:
 .venv\Scripts\python scripts/startup_while_moving_test.py COM6
 ```
 
+`scripts/late_reply_test.py` verifies that a command nobody waited for (cancelled, timed out,
+or killed by an emergency stop) doesn't disturb the next one. It only uses dwells, so nothing
+moves, and takes about 45 s:
+
+```
+.venv\Scripts\python scripts/late_reply_test.py COM6
+```
+
 ## Running the hardware scripts against grblHAL/Simulator
 
 [grblHAL/Simulator](https://github.com/grblHAL/Simulator) compiles the real grblHAL core
 into a host program and can serve it over TCP. Every script above accepts a
 `socket://host:port` URL in place of a serial port, and `scripts/simulator_suite.sh` runs
-the seven that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
-`program`, `confirm`, `limits`, `startup_while_moving`) against it. Each script gets its own
+the eight that don't depend on board-specific behavior (`smoke`, `ownership`, `subscribe`,
+`program`, `confirm`, `limits`, `startup_while_moving`,
+`late_reply`) against it. Each script gets its own
 fresh simulator. CI runs this on every push and PR against a pinned commit of the
 [DavidLDawes/Simulator](https://github.com/DavidLDawes/Simulator) fork, which carries fixes
 upstream doesn't have yet: lost status replies, a startup segfault, and a UART race (see

@@ -6,8 +6,8 @@ its numbered uncertainties (§4); this file tracks execution against it.
 
 ## Status
 
-Last updated 2026-09-24 (the bench Pico now runs firmware built from the user's core fork,
-including the build-info fix, verified with all nine hardware scripts - item 24).
+Last updated 2026-12-22 (item 26 fixed; items 27-30 planned, after checking what Anthropic
+and Arm have published about the real MHS - see `MHS-PUBLIC.md`). The bench Pico runs firmware built from the user's core fork (item 24).
 
 | # | Item | Status |
 |---|---|---|
@@ -29,13 +29,18 @@ including the build-info fix, verified with all nine hardware scripts - item 24)
 | 16 | Automated tests + CI | **done** — `ownership.py`, `parsing.py`, `limits.py`, `GrblStatus.parse()`, `server.py`'s pure helpers, and `grbl_link.py`'s own multiplexing/reconnect logic (mocked serial transport) all unit-tested (138 tests) + GitHub Actions |
 | 17 | Packaging: console-script entry point | **done** |
 | 18 | Per-axis position/velocity/acceleration limits (`limits.py`, `MHS_LIMITS_CONFIG`) | **done**, unit-tested (26 tests) + verified on hardware |
-| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now seven) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
+| 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now eight) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
 | 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
 | 23 | Thread-based serial transport replacing `pyserial-asyncio` | **done**, unit-tested + verified on hardware (including a physical USB unplug) and the simulator |
 | 25 | Several boards: select by USB serial, exclusive open, device-id rule, driver check, identity; `list_boards.py`, `mcp_config.py` (Controller/PICO2-PLAN.md item 3) | **done**, unit-tested (181) + verified on the Pico 2: hardware suite 9/9, reboot scripts via `hwgrep://SER=`, refusals (wrong driver, busy board, ambiguous selector, bad id). Found and fixed on the way: a close-order race that crashed a server once in ~25 startups |
 | 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
+| 26 | Bug: a command whose caller stopped waiting (timeout, client cancel) left its reply for the next command; a reset mid-command held the link for 30 s | **done**, unit-tested + verified on the Pico 2 and the simulator (`late_reply_test.py`) |
+| 27 | Reference document plus operator notes, matching MHS's public "reference file" and "tags" | **planned** |
+| 28 | Shared operations layer, so every front end goes through the same safety checks | **planned**, needed by 29 |
+| 29 | Device Connect front end (Arm's public part of MHS), experimental and optional | **planned**, after 28 |
+| 30 | Conform to the real MHS spec | **blocked**: not published |
 
 Everything marked "done" has been verified against the real bench grblHAL/RP2040
 controller, not just read through - see each section below for how.
@@ -779,7 +784,112 @@ Not verified: the post-reconnect identity check against a genuinely re-flashed b
 That needs an image for a different chip, which the Pico 2 would refuse to boot. It's
 covered by unit tests with a fake link.
 
+### Late replies (item 26)
+
+Replies carry nothing that says which line they answer; only their order does. All
+commands shared one reply queue, so a reply whose caller had stopped waiting went to the
+*next* command, and every one after that was off by one. Two ways to get there:
+- **a timeout**: `home` had the ordinary 30 s, and `$H` is answered only when homing ends;
+- **the MCP client cancelling a call** (Esc in Claude Code), which cancels the
+  `send_command()` under it. On the old code, after one cancelled `G4 P3`, the next `info`
+  came back empty and a 20 s dwell reported `ok` after 0.0 s.
+
+Now each command has its own `_Command` record, which outlives its caller:
+- An abandoned command's reply is discarded when it arrives. Until then nothing else is
+  sent: later calls wait, then fail with "was not sent: the controller still hasn't answered
+  ...". Refusing is deliberate. Guessing that the reply is lost would bring the bug back.
+- **A reset ends the wait.** core never answers a line that a reset interrupted
+  (`if(ABORTED) break;`, protocol.c); it only prints its banner. An emergency stop used to
+  leave the link blocked for the rest of the 30 s, so `$X` had to wait too. Now it's ~1.5 s
+  (`RESET_GRACE_S`, because a line sent just after the reset does get its reply).
+- A reply with nothing outstanding is dropped, for example one to a line that a previous
+  server process sent.
+- `home` waits `MHS_HOMING_TIMEOUT_S` (default 300).
+
+**The bench caught what the simulator couldn't.** The first version passed every unit test
+and the whole simulator suite, then failed on the Pico 2: core also prints the banner as a
+greeting, 200 ms after a USB connection opens. A dwell already running at that point was
+declared lost, and its real `ok` then went to the next command: the same bug, from the fix. A
+banner within `GREETING_S` of connecting now counts as a reset only if this link sent one.
+
+Verified: `late_reply_test.py` 3 of 3 on the Pico 2 (RP2350, COM7), as well as
+`reconnect_test` and `native_autoreport_test`; all 8 suite scripts on the simulator, where
+the new script fails against the old link; unit tests on Python 3.10 and 3.15; 1.01 ms per
+line, unchanged. **Not run on hardware:** the scripts that move axes, and a real homing cycle
+(homing is disabled on the bench).
+
+**Left as is:** a program line that legitimately takes over 30 s (a long `G4`, or `M0` waiting
+for the operator) still fails its job, as before. It no longer corrupts what follows. Fixing it
+means deciding how long a job may wait on one line.
+
 ## What's next
+
+### Toward the real MHS (items 26-30)
+
+Anthropic, Arm and HHMI Janelia have a Model Hardware Standard in a closed research
+preview. `MHS-PUBLIC.md` has the sourced facts, a comparison with this project, and the
+results of running Arm's Device Connect. In short: the spec isn't public, so compliance
+isn't possible yet. Device Connect is the one real component that is, and it can be
+targeted now.
+
+Order: 27, 28, 29 (26 is done). Items 27 and 28 are worth doing even if MHS never ships.
+
+**26. Late replies: done** - see its section above.
+
+**27. Reference document and operator notes.** MHS drivers generate a reference file from the
+device's facts plus natural-language tags its owner writes. Do the same:
+- a `device://{id}/reference` resource: what can be read, what can be set, what actions
+  exist, which limits are enforced **and by whom** (this server, grblHAL, or nobody);
+- operator notes from a file named by an environment variable: tool fitted, clamp
+  positions, what is on the bed. Label them as operator-supplied and unverified, separate
+  from the generated `description`, which stays generated-only.
+
+The layout is ours and will change when the real format is published. Keep it a thin
+rendering of `_build_capabilities()`, so that change stays cheap.
+
+**28. Shared operations layer.** The limit checks, clamping, confirmation and ownership calls
+live inside `server.py`'s MCP tool bodies. A second front end would have to copy them, and
+item 18 already showed what one missed path costs. Move them into a module with no MCP
+imports that both front ends call. This is layer 2 of "Device abstraction" below, for a
+reason that section didn't foresee: not a second device kind, but a second way in to the
+same device. Keep it grblHAL-shaped; the decision not to generalize still stands.
+
+**29. Device Connect front end (experimental).** A separate entry point that runs the shared
+layer as a Device Connect driver, in an optional extra (it needs Python 3.11 or newer; the
+core package supports 3.10). Only one process can hold the serial port, so it runs instead of
+the MCP server, and agents reach it through Arm's MCP bridge. It also gives scripts a way to
+drive the machine with our safeguards in force. Requirements, each from a test or from
+reading their code:
+- **No call may block.** Their runtime handles one command at a time per device, so a stop
+  waits behind whatever is running (5.5 s in the test). Homing and programs must return a job
+  id at once and report completion as an event. So must single lines and moves: `ok` is
+  delayed when the planner is full, and by a dwell (`G4`).
+- **Measure stop latency while busy, on the simulator and then the Pico, before calling it
+  usable.** If it can't match the MCP server's, say so in the docs or don't ship it.
+- **Localhost only by default.** Their default is LAN discovery, and in insecure mode
+  anyone on the network can call the device. Anything wider needs their authenticated setup and
+  an explicit setting.
+- **Don't base ownership on the caller id.** It comes from the message. Use a token
+  returned by `acquire_control`.
+- **Put ranges and allowed values in the descriptions**, since the generated schema drops
+  them, and validate every argument in the driver.
+- Pin the version: it's a 0.x beta that is already deprecating its first API.
+
+**30. Conform to the published spec.** Nothing to do until it exists. When it does:
+compare it with `MHS-PUBLIC.md`'s "Not published" list, then remap item 27's document and
+item 29's front end. Don't rename tools or invent a `read`/`write` layer before then.
+
+**Not doing:** targeting a community "OpenMHS" (independent designs, not the standard);
+Strands Robots (its MHS build is only for preview participants); running MHS on the
+microcontroller (no public implementation, and `MHS-PROPOSAL.md` §3's reasons for a PC-side
+server still hold).
+
+**For the user, optional:** apply to the preview again. The August call was aimed at labs and
+manufacturers, but the announcement says the next phase should cover "more of the devices
+developers build on" and names Raspberry Pi as an early adopter. A driver already verified
+on RP2040 and RP2350 hardware is a more specific case than a general request.
+
+### Everything else
 
 Everything from the original review-driven roadmap (items 1-18) is now done, and items
 19-22 added the simulator CI tier, the machine description, startup-while-moving, and
@@ -795,7 +905,7 @@ hardening nobody's hit a concrete need for yet:
 - **Genuinely new scope** (`MHS-PROPOSAL.md` §4 uncertainties 2, 5, 6, all still
   unresolved by design, not by oversight - see its §6): multi-device support, a
   generalized cross-hardware-class capability-manifest schema, SSE/HTTP transport for
-  remote clients, `jobs/{job_id}` as a true subscribed resource (currently poll +
+  remote clients (item 29 would be the first network path), `jobs/{job_id}` as a true subscribed resource (currently poll +
   `progressToken` only), and notification-cadence coalescing if auto-report ever needs
   to run faster than what's been used on the bench so far.
 - **Small hardening**: pruning `_jobs`/`_subscribers` for a long-lived deployment
@@ -817,6 +927,10 @@ any of these happens:
   above, orthogonal to this one;
 - **board differences leaking into code** - `if simulator:`/`if pico:` branches in
   `server.py` or `scripts/`.
+
+**Update 2026-12-22:** item 28 needs part of this for a different reason, a second front end
+to the same device. It extracts layer 2 below, still grblHAL-shaped, and doesn't add a
+general interface.
 
 What the seam looks like today, so that decision starts from facts rather than a re-read of
 `server.py`. **Everything `server.py` uses from `grbl_link.py`:**
