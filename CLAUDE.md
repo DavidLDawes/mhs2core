@@ -23,7 +23,7 @@ don't treat the community "OpenMHS" repos as the standard.
 
 ## Architecture
 
-Seven files, one responsibility each:
+Eight files, one responsibility each:
 
 - **`mhs2core/grbl_link.py`** - the transport. `GrblLink` is a long-lived asyncio
   connection to one controller, multiplexing three kinds of traffic on one serial port:
@@ -59,6 +59,10 @@ Seven files, one responsibility each:
   via `MHS_BOARDS` or next to this checkout) for `scripts/list_boards.py` and
   `scripts/mcp_config.py`. The server never reads it; it's configured by environment
   variables, one process per board. Unit-tested (`tests/test_registry.py`).
+- **`mhs2core/reference.py`** - renders `device://{id}/reference` from `_build_capabilities()`'s
+  result and the registered resources and tools, plus the operator's notes
+  (`MHS_OPERATOR_NOTES`). Pure except for reading that file. Unit-tested
+  (`tests/test_reference.py`).
 - **`mhs2core/server.py`** - the MCP wiring: `FastMCP` resources and tools built on top of
   a `GrblLink`, a `ControlRegistry`, and a `LimitsConfig`, plus the `resources/subscribe`
   machinery for `.../state`.
@@ -133,6 +137,11 @@ Seven files, one responsibility each:
   add the structured field too, and derive a setting's meaning from core/, not memory:
   `$21`/`$22` are bitfields whose bit 0 is the enable bit, and `REBOOT` appears in `$I`'s
   `NEWOPT` only when the driver sets `hal.reboot`.
+- **`.../reference` says who enforces each limit, so keep it true.** If you change what
+  mhs2core checks, update `_limit_rows()`/`_limit_gaps()` in the same change, and confirm the
+  claim by trying to break it (that's how item 31 was found). Operator notes stay quoted,
+  labelled unverified and out of `description`. A new gated tool goes in `GATED_TOOLS`; a test
+  compares that with the code.
 - **`run_gcode_program` enforces confirmation itself, via a plain argument, not MCP
   elicitation.** Over `MHS_CONFIRM_LINE_THRESHOLD` lines (default 20), a call without
   `confirm=True` returns a preview and runs nothing; a client needs to call again with
@@ -199,6 +208,8 @@ Seven files, one responsibility each:
 
 ## Known limitations (see `PLAN.md` for the fuller list)
 
+- **`MHS_LIMITS_CONFIG` can be exceeded** with a work offset or inches active, or when
+  `$110`/`$120` was already above the ceiling (`PLAN.md` item 31, open).
 - **`capabilities`'s aux-port entries carry no capability bits**, including the `async`
   one - not a gap in this project, a gap in what `$PINS` puts on the wire at all (see above).
 - **One board per server process, by design.** Several boards means several servers
