@@ -32,7 +32,7 @@ Last updated 2026-12-23 (items 26-29, 31 and 32 done; 30 waits for the real MHS 
 | 19 | Simulator CI tier: hardware scripts against grblHAL/Simulator on every push (now ten) | **done** — plus three bugs it found, fixed and verified on hardware (see below) |
 | 20 | Plain-language machine description in `capabilities`; manual bench work via the MCP Inspector | **done**, unit-tested + verified on hardware and the simulator |
 | 21 | Server starts cleanly while the machine is still moving; `"Unresponsive"` vs `"Disconnected"`; simulator lost-status fix (fork) | **done**, unit-tested + verified on hardware and the simulator |
-| 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; a Windows transport fix is proposed (see below) |
+| 22 | `run_gcode_program(file=)` confined to `MHS_PROGRAM_DIR`; streaming throughput measured | **done**, unit-tested + verified on hardware and the simulator; the Windows transport fix it proposed is item 23 |
 | 23 | Thread-based serial transport replacing `pyserial-asyncio` | **done**, unit-tested + verified on hardware (including a physical USB unplug) and the simulator |
 | 25 | Several boards: select by USB serial, exclusive open, device-id rule, driver check, identity; `list_boards.py`, `mcp_config.py` (Controller/PICO2-PLAN.md item 3) | **done**, unit-tested (181) + verified on the Pico 2: hardware suite 9/9, reboot scripts via `hwgrep://SER=`, refusals (wrong driver, busy board, ambiguous selector, bad id). Found and fixed on the way: a close-order race that crashed a server once in ~25 startups |
 | 24 | Simulator startup segfault: `printBlock()` read the planner from the wrong thread | **done**, fixed in the user's fork and proven (11 of 400 launches crashed before, 0 after); CI builds the fix; the core fix is on the Pico (firmware from the user's core fork) |
@@ -677,7 +677,7 @@ flag would not have avoided it: that flag only gates the call while a client is
 connected.
 
 **Fix, in the user's fork** (`DavidLDawes/Simulator#2`, merged as `e3bb615`; CI now
-builds `3321177`, which includes it): the call moves into `sim_process_realtime()`, the
+builds `9f4dff8`, which includes it): the call moves into `sim_process_realtime()`, the
 `grbl.on_execute_realtime` hook that already runs on the grbl thread each main-loop
 pass. The planner is then only read by the thread that mutates it. **Proven:**
 - **Launch hammer:** 400 launches segfaulted **11** times before the fix, **0** after.
@@ -701,8 +701,8 @@ pass. The planner is then only read by the thread that mutates it. **Proven:**
   single-producer/single-consumer designs with fences, likely TSan false positives. One
   is real: `uart_interrupt_handler()` could clear `uart.tx_irq_enable` just after
   `serialPutC()` set it, leaving transmit disabled with a byte pending until the next
-  write. **Fixed in the fork** (`DavidLDawes/Simulator#3`, merged as `3321177`, which CI
-  now builds): matching `seq_cst` fences, and a recheck of `head` after clearing the
+  write. **Fixed in the fork** (`DavidLDawes/Simulator#3`, merged as `3321177`; CI now
+  builds `9f4dff8`, which includes it): matching `seq_cst` fences, and a recheck of `head` after clearing the
   enable. This one is **defensive**. The stall was never observed before or after the
   fix (40,000 round trips and 4,000 `$$` dumps each), since the window is a few
   instructions wide. No latency change, and the suite passes 7/7 x3.
@@ -1023,7 +1023,7 @@ Everything from the original review-driven roadmap (items 1-18) is now done, and
 19-22 added the simulator CI tier, the machine description, startup-while-moving, and
 program files. Item 21's two follow-ups are fixed as well: the `"Unresponsive"` state, and the
 simulator's lost status reports (fixed in the fork). CI builds the fork's merged
-`master` (`3321177`), which also fixes the startup segfault and a UART race (item 24). Item 23 replaced the transport, making streaming about 13x faster
+`master` (`9f4dff8`), which also fixes the startup segfault and a UART race (item 24). Item 23 replaced the transport, making streaming about 13x faster
 on Windows and matching the hardware's 1 ms round trip, verified on hardware down to a
 physical USB unplug. Otherwise, nothing
 open is a gap in what was planned;
